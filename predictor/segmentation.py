@@ -100,12 +100,12 @@ def get_model(family="mosquito", pretrained=True):
     config = get_config(family)
     device = torch.device(config["device"])
     model_path = config["model_paths"]["segmentation"]
-    
+
     # Create the base Unet++ model with EfficientNet-b0 encoder
     base_model = smp.UnetPlusPlus(
         encoder_name="efficientnet-b0",
         encoder_weights="imagenet",
-        in_channels=3,  # 1 channel image + 2 coord channels
+        in_channels= 1 + 2,  # image channel + 2 coord channels
         classes=1       # Binary segmentation output
     )
 

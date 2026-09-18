@@ -289,7 +289,7 @@ def crop_to_ratio(image, height_ratio=0.5, width_ratio=1.0):
     return image_cropped
 
 
-def CLAHE(image, clip_limit=0.1, nbins=128, strong=False):
+def CLAHE(image, clip_limit=0.1, nbins=128, contrast="Soft"):
     """
     Apply CLAHE (Contrast Limited Adaptive Histogram Equalization).
 
@@ -299,8 +299,8 @@ def CLAHE(image, clip_limit=0.1, nbins=128, strong=False):
         image (np.ndarray): RGB or grayscale image
         clip_limit (float): Clipping limit for contrast enhancement. Default 0.1.
         nbins (int): Number of histogram bins. Default 128.
-        strong (bool): If True, apply stronger enhancement (clip=0.6, nbins=48).
-                      Default False.
+        contrast (str): One of "Soft", or "Strong" to determine the level of contrast enhancement.
+                      Default "Soft".
 
     Returns:
         np.ndarray: Contrast-enhanced grayscale image, with median filtering applied
@@ -308,12 +308,13 @@ def CLAHE(image, clip_limit=0.1, nbins=128, strong=False):
     # Convert to grayscale if needed — use float32 mean for speed
     gray_image = np.mean(image, axis=-1, dtype=np.float32) if image.ndim == 3 else image
 
-    if strong:
+    if contrast == "Soft" or contrast==None:
+        image = skimage.exposure.equalize_adapthist(gray_image, clip_limit=0.1, nbins=128)
+    elif contrast == "Strong":
         image = skimage.exposure.equalize_adapthist(gray_image, clip_limit=0.6, nbins=48)
-    else:
-        image = skimage.exposure.equalize_adapthist(
-            gray_image, clip_limit=clip_limit, nbins=nbins
-        )
+
+    if contrast == None:
+        return image
 
     # Apply median filter to reduce noise (reuse pre-computed disk)
     image = skimage.filters.median(image, _MEDIAN_DISK)
@@ -369,7 +370,7 @@ def transform_image(
         image (np.ndarray): Input image (normalized to [0, 1])
         mask_aligned (np.ndarray): Binary mask to apply
         contrast (str or None): Contrast enhancement mode. Options:
-                               - None: No enhancement (returns RGB image)
+                               - None: No enhancement (returns CLAHE image without median filter)
                                - "Soft": Standard CLAHE (default)
                                - "Strong": Aggressive CLAHE
         resize_size (int): Target width for resizing. Default from CONFIG.
@@ -394,18 +395,8 @@ def transform_image(
     mask_realigned = image[:, :, 0] != 0
 
     # Apply contrast enhancement if requested
-    if contrast is None:
-        return image
-    elif contrast == "Soft":
-        clahe_image = CLAHE(image) * mask_realigned
-        return clahe_image
-    elif contrast == "Strong":
-        clahe_image = CLAHE(image, strong=True) * mask_realigned
-        return clahe_image
-    else:
-        raise ValueError(
-            "Invalid contrast option. Must be None, 'Soft', or 'Strong'."
-        )
+    clahe_image = CLAHE(image, contrast=contrast) * mask_realigned
+    return clahe_image
 
 
 def process_image_with_landmarks(image_raw, background_padding=0):

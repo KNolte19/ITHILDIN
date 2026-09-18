@@ -83,9 +83,10 @@ def run_prediction(file, save_path="test", family="mosquito", timing_info=None, 
     image_ithildin = image_processing.transform_image(
         image_aligned,
         mask_aligned,
-        contrast="Soft",
+        contrast=CONFIG["contrast"],
         resize_size=CONFIG["segmentation_image_size"][0],
     )
+
     timing_info["preprocessing"] = time.time() - step_start
 
     # Step 2: Segmentation prediction
@@ -114,7 +115,7 @@ def run_prediction(file, save_path="test", family="mosquito", timing_info=None, 
         image_classifier = image_processing.transform_image(
             image_aligned,
             mask_aligned,
-            contrast="Strong",
+            contrast="Strong",  # The CNN classifier always uses strong CLAHE
             resize_size=CONFIG["classifier_image_size"][0],
         )
         predicted_species_scores = prediction.run_classification(image_classifier, family, calibration=True)

@@ -34,6 +34,7 @@ MOSQUITO_CONFIG = {
     "segmentation_image_size": (640, 320), # Input size for segmentation model
     "landmark_image_size": (480, 240), # Input size for landmark model
     "classifier_image_size": (480, 240), # Input size for classification model
+    "contrast": "Soft",
     "model_paths": {
         "segmentation": "training/models_mosquito/mosquito_segmentation_weights_fold-1.pth", # Path to segmentation model weights
         "landmark": "training/models_mosquito/mosquito_landmark_weights_fold-1.pth", # Path to landmark model weights
@@ -108,6 +109,7 @@ DROSOPHILA_CONFIG = {
     "segmentation_image_size": (640, 320),
     "landmark_image_size": (480, 240),
     "classifier_image_size": (480, 240),
+    "contrast": "Soft",
     "model_paths": {
         "segmentation": "training/models_drosophila/drosophila_segmentation_weights_fold-0.pth",
         "landmark": "training/models_drosophila/drosophila_landmark_weights_fold-0.pth",
@@ -149,6 +151,7 @@ TSETSE_CONFIG = {
     "segmentation_image_size": (640, 320),
     "landmark_image_size": (480, 240),
     "classifier_image_size": (480, 240),
+    "contrast": "Soft",
     "model_paths": {
         "segmentation": "training/models_tsetse/tsetse_segmentation_weights_fold-0.pth",
         "landmark": "training/models_tsetse/tsetse_landmark_weights_fold-0.pth",
@@ -181,15 +184,17 @@ TSETSE_CONFIG = {
 # ========== Psychodidae Configuration ==========
 PSYCHODIDAE_CONFIG = { 
     "family": "psychodidae",
-    "has_classification": True,
+    "has_classification": False,
     "root_path": _ROOT_PATH,
     "device": _detect_device(),
     "segmentation_image_size": (640, 320),
     "landmark_image_size": (480, 240),
     "classifier_image_size": (480, 240),
+    # Contrast for the segmentation model input only (see MOSQUITO_CONFIG)
+    "contrast": None,
     "model_paths": {
-        "segmentation": "training/models_psycho/psycho_segmentation_weights_fold-0.pth",
-        "landmark": "training/models_psycho/landmark_weights_fold-0_data_psycho.pth", 
+        "segmentation": "training/data_psycho/segmentation_weights_fold-0.pth",
+        "landmark": "training/data_psycho/landmark_weights_fold-0_data_psycho.pth", 
         "classification": "training/models_mosquito/mosquito_classifier_1_evaluation.pth" # Placeholder, not used 
     },
     "N_landmarks": 12, 

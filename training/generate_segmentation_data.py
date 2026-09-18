@@ -41,18 +41,25 @@ except ImportError as e:
     sys.exit(1)
 
 
-def process_images(experiment_name, root_path, image_size, verbose=True):
+def process_images(experiment_name, root_path, image_size, background_padding=20, verbose=True):
     """
     Process raw images by applying alignment and normalization.
-    
+
     This function loads raw images from the image_raw folder, applies the standard
     image processing pipeline (alignment, background removal, normalization), and
     saves the processed images as PNG files.
-    
+
     Args:
         experiment_name (str): Name of the experiment/dataset (e.g., 'data_droso', 'data_tsetse')
         root_path (str): Root path of the project
         image_size (int): Target width for the processed images (height will be half of width)
+        background_padding (int): Padding around the detected wing in pixels.
+                                  Defaults to 20 to match deployment (main.py) and
+                                  generate_landmark_data.py.
+                                  NOTE: annotator masks are drawn on top of the
+                                  processed images, so a dataset whose masks were
+                                  annotated under a different padding must be
+                                  re-annotated. See GUIDE_segmentation.md.
         verbose (bool): Whether to print progress information
         
     Returns:
@@ -106,8 +113,11 @@ def process_images(experiment_name, root_path, image_size, verbose=True):
                 successful += 1
                 continue
             
-            # Apply image processing pipeline
-            image_aligned, mask_aligned, mask = image_processing.process_image(image_paths[i])
+            # Apply image processing pipeline with padding
+            image_aligned, mask_aligned, mask = image_processing.process_image(
+                image_paths[i],
+                background_padding=background_padding
+            )
             image = image_processing.transform_image(
                 image_aligned, 
                 mask_aligned, 
@@ -296,6 +306,15 @@ For more information, see the README.md in this folder.
     )
     
     parser.add_argument(
+        "--background-padding",
+        type=int,
+        default=20,
+        help="Padding around detected wing in pixels (default: 20, matching deployment). "
+             "Datasets annotated under a different padding must be re-annotated "
+             "(see GUIDE_segmentation.md)"
+    )
+
+    parser.add_argument(
         "--process-only",
         action="store_true",
         help="Only process images, don't create training arrays"
@@ -342,7 +361,11 @@ For more information, see the README.md in this folder.
                 print("STEP 1: Processing Images")
                 print("=" * 70)
             
-            num_processed = process_images(args.experiment, root_path, image_size, verbose)
+            num_processed = process_images(
+                args.experiment, root_path, image_size,
+                background_padding=args.background_padding,
+                verbose=verbose
+            )
             
             if num_processed == 0:
                 print("ERROR: No images were processed successfully")

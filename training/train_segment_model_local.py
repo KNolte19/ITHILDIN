@@ -6,11 +6,10 @@ It's designed to run locally with direct access to the training data in the repo
 
 For Colab version with Google Drive integration, use train_segment_model_colab.ipynb instead.
 
-Author: ITHILDIN Project
+Author: Kristopher Nolte
 """
 
 import os
-import sys
 import torch
 import math
 import json
@@ -18,60 +17,77 @@ import numpy as np
 import matplotlib.pyplot as plt
 import skimage as ski
 import torchvision.transforms as transforms
+import torch.nn.functional as F
 import torchvision.transforms.functional as TF
 import segmentation_models_pytorch as smp
 from torchvision.transforms import v2
-from torch.utils.data import Dataset, DataLoader
-from skimage.morphology import skeletonize, dilation
+from torch.utils.data import Dataset, DataLoader, SubsetRandomSampler
+from skimage.morphology import skeletonize, dilation, diamond
 from sklearn.model_selection import KFold
 import torch.nn as nn
+
+# ============================================================================
+# ENVIRONMENT & DATA LOCATION
+# THIS IS THE ONLY SECTION THAT DIFFERS BETWEEN THE LOCAL AND COLAB VERSION
+# ============================================================================
+
+EXPERIMENT = "data_psycho"  # Your experiment name (should match data directory)
+DATA_PATH = "./training/{}/".format(EXPERIMENT)  # Path to training data directory (relative to repo root)
+OUTPUT_DIR = "./training/{}/".format(EXPERIMENT)  # Directory to save trained models
+NUM_WORKERS = 0  # DataLoader workers (0 is safest on macOS/MPS).
+                 # The tubed skeleton is computed per sample on the CPU inside the
+                 # dataset. With 0 workers that cost sits in the training loop; a
+                 # value of 2-4 hides it behind the GPU step where the platform allows it.
 
 # ============================================================================
 # CONFIGURATION PARAMETERS - Modify these for your experiment
 # ============================================================================
 
-# Experiment Settings
-EXPERIMENT = "example"  # Your experiment name
-DATA_PATH = "./{}/".format(EXPERIMENT)  # Path to training data directory
-
 # Training Hyperparameters
 LEARNING_RATE = 1e-4  # Initial learning rate
-EPOCHS = 16  # Number of training epochs
+EPOCHS = 32  # Number of training epochs
 BATCH_SIZE = 8  # Batch size for training
 IMAGE_SIZE = 640  # Input image size (square)
 
+# Image Processing Settings
+# Contrast enhancement applied to the model input. Must match the setting used
+# at deployment (transform_image(contrast=...) in main.py, currently "Soft").
+# "Soft"/"Strong" produce a grayscale CLAHE image; None applies no CLAHE or
+# median filtering and keeps the 3-channel colour image.
+CONTRAST = None  # Options: "Soft" (CLAHE clip 0.1), "Strong" (CLAHE clip 0.6), None (CLAHE without median)
+
 # Loss Function Parameters
-ALPHA = 0.25  # Weight balance between general loss and skeleton loss
+# Skeleton Recall Loss (Kirchhoff et al. 2024, Eq. 2) 
+SKELETON_WEIGHT = .5  # Weight of the skeleton recall term added to the normal loss
 
 # Learning Rate Scheduler Parameters
-WARMUP_EPOCHS = 8  # Number of warmup epochs
-WARMUP_FACTOR = 0.05  # Starting learning rate multiplier for warmup
+WARMUP_EPOCHS = 12  # Number of warmup epochs
+WARMUP_FACTOR = 0.01  # Starting learning rate multiplier for warmup
 
 # Cross-Validation Settings
 K_FOLDS = 5  # Number of folds for cross-validation
 FOLD = 0  # Which fold to train on (0 to K_FOLDS-1)
 
-# Model Settings
-# PRETRAINED_BOOL = False  # Whether to use pretrained weights
-# PRETRAINED_MODEL_PATH = None  # Path to pretrained model (if PRETRAINED_BOOL is True)
-
-# Example if you want to use pretrained weights from a previous fold:
-PRETRAINED_BOOL = True
-PRETRAINED_MODEL_PATH = "./training/models_mosquito/mosquito_segmentation_weights_fold-1.pth"
-
-# Output Settings
-OUTPUT_DIR = "./{}/".format(EXPERIMENT)  # Directory to save trained models
+# Transfer Learning Settings
+RETRAIN = True  # True: warm-start the full model from RETRAIN_WEIGHTS.
+                 # False: train from scratch (ImageNet-pretrained encoder only).
+RETRAIN_WEIGHTS = "training/models_mosquito/mosquito_segmentation_weights_fold-1.pth"  
 
 # Hardware Settings
 DEVICE = None  # Will auto-detect if None (cuda/mps/cpu)
 
 # Visualization Settings
-SHOW_PREVIEW = False  # Set to True to display training data preview
+SHOW_PREVIEW = True  # Set to True to display training data preview
 SAVE_PREVIEW = True  # Set to True to save preview images
 
 # ============================================================================
 # SETUP
 # ============================================================================
+
+# Seed RNGs for reproducibility (KFold uses its own random_state=42 below)
+torch.manual_seed(42)
+np.random.seed(42)
+
 
 # Auto-detect device if not specified
 if DEVICE is None:
@@ -93,7 +109,10 @@ print(f"Data Path: {DATA_PATH}")
 print(f"Epochs: {EPOCHS}, Batch Size: {BATCH_SIZE}")
 print(f"Learning Rate: {LEARNING_RATE}")
 print(f"Image Size: {int(IMAGE_SIZE*.5)}x{IMAGE_SIZE}")
-print(f"Fold: {FOLD}/{K_FOLDS}")
+print(f"Contrast: {CONTRAST}")
+print(f"Fold: {FOLD} (of {K_FOLDS} folds, 0-indexed)")
+print(f"Skeleton recall weight: {SKELETON_WEIGHT}")
+print(f"Retrain from existing weights: {RETRAIN}")
 print(f"Output Directory: {OUTPUT_DIR}")
 print(f"{'='*60}\n")
 
@@ -112,15 +131,21 @@ class CustomDataset(Dataset):
         output_transforms: Transforms to apply to output masks
         augment_transforms: Geometric augmentation transforms
         augment_bool: Whether to apply augmentations
+
+    Returns per item: (input image, segmentation mask, tubed skeleton of the mask).
+    The tubed skeleton is derived from the ground truth AFTER augmentation, as
+    prescribed by Skeleton Recall Loss (Alg. 1), and is a constant target for the
+    loss - it is never computed from the prediction.
     """
     def __init__(self, file_path_input, file_path_output, input_transforms,
-                 output_transforms, augment_transforms, augment_bool=False):
+                 output_transforms, augment_transforms, augment_bool=False, contrast=None):
         self.input = np.load(file_path_input).astype(np.float32)
         self.output = np.load(file_path_output).astype(np.float32)
         self.input_transforms = input_transforms
         self.output_transforms = output_transforms
         self.augment_transforms = augment_transforms
         self.augment_bool = augment_bool
+        self.contrast = contrast
 
     def __len__(self):
         return len(self.input)
@@ -151,18 +176,66 @@ class CustomDataset(Dataset):
 
         return input_img, output_img
 
-    def CLAHE_transform(self, image):
-        """Apply CLAHE (Contrast Limited Adaptive Histogram Equalization)."""
+
+    def contrast_transform(self, image, contrast):
+        """
+        Apply the given contrast enhancement.
+
+        Mirrors CLAHE() / transform_image() in transform/image_processing.py:
+        - "Soft": grayscale + CLAHE (clip_limit=0.1, nbins=128) + median filter
+        - "Strong": grayscale + CLAHE (clip_limit=0.6, nbins=48) + median filter
+        - None: no processing, the image stays a 3-channel colour image
+
+        Returns a (H, W) grayscale tensor, or the (3, H, W) input for None.
+        """
+        
         # Reduce dimension
         image = torch.mean(image, dim=0).numpy()
-        
+
         # Apply CLAHE
-        clahe_image = ski.exposure.equalize_adapthist(image, clip_limit=.1, nbins=128)
+        if contrast == "Soft" or contrast==None:
+            clahe_image = ski.exposure.equalize_adapthist(image, clip_limit=0.1, nbins=128)
+        elif contrast == "Strong":
+            clahe_image = ski.exposure.equalize_adapthist(image, clip_limit=0.6, nbins=48)
+        else:
+            raise ValueError("Invalid contrast option. Must be None, 'Soft', or 'Strong'.")
+
+        if contrast is None:
+            return torch.tensor(clahe_image, dtype=torch.float32)
 
         # Use median filter to reduce noise
         clahe_image = ski.filters.median(clahe_image, ski.morphology.disk(2))
 
         return torch.tensor(clahe_image, dtype=torch.float32)
+
+    @staticmethod
+    def tubed_skeleton(mask, threshold=0.5):
+        """
+        Tubed Skeletonization of a ground truth mask (Kirchhoff et al. 2024, Alg. 1).
+
+        1. binarize the mask
+        2. skeletonize it
+        3. dilate the skeleton with a diamond kernel of radius 2 to make it tubular
+        4. multiply back with the mask so the tube never leaves the structure
+
+        CPU-only and non-differentiable by design: it is applied to the label, not
+        to the network output.
+
+        Args:
+            mask: (1, H, W) float tensor holding the ground truth segmentation.
+
+        Returns:
+            (1, H, W) float32 tensor with 1.0 on the tubed skeleton.
+        """
+        binary = mask.detach().cpu().numpy()[0] > threshold
+
+        if not binary.any():
+            return torch.zeros_like(mask, dtype=torch.float32)
+
+        skeleton = skeletonize(binary)
+        tubed = dilation(skeleton, diamond(2)) & binary
+
+        return torch.from_numpy(tubed.astype(np.float32)).unsqueeze(0)
 
     def __getitem__(self, idx):
         input_img = self.input[idx]
@@ -175,13 +248,33 @@ class CustomDataset(Dataset):
         # Apply geometric augmentations if enabled
         if self.augment_bool:
             input_img, output_seg = self.geo_transform(input_img, output_seg)
+
+        # Foreground mask from the first channel, as in the deployment pipeline
+        # (taken before photometric augmentation, which can lift the background above 0)
+        mask = input_img[0] != 0
+
+        # Apply photometric augmentations if enabled
+        if self.augment_bool:
             input_img = self.augment_transforms(input_img)
 
-        # Apply CLAHE
+        # Contrast enhancement, then zero the background
+        # (matches transform_image: clahe_image * mask_realigned)
         input_img = torch.clamp(input_img, 0, 1)
-        input_img = self.CLAHE_transform(input_img).unsqueeze(0) 
+        input_img = self.contrast_transform(input_img, contrast=self.contrast)
+        if input_img.dim() == 2:
+            input_img[~mask] = 0.0
+            input_img = input_img.unsqueeze(0)  # (1, H, W) grayscale
+        else:
+            input_img[:, ~mask] = 0.0  # (3, H, W) colour image when CONTRAST is None
 
-        return input_img, output_seg
+        # Keep mask strictly binary after interpolation/augmentation
+        output_seg = torch.clamp(output_seg, 0, 1)
+
+        # Tubed skeleton of the ground truth, computed after augmentation so it
+        # matches the geometry of this sample
+        skeleton = self.tubed_skeleton(output_seg)
+
+        return input_img, output_seg, skeleton
 
 # ============================================================================
 # LOAD DATA
@@ -225,13 +318,13 @@ print(f"Testing samples: {len(test_idx)}")
 
 input_transforms = transforms.Compose([
     transforms.ToTensor(),
-    transforms.Resize((IMAGE_SIZE*.5, IMAGE_SIZE))
+    transforms.Resize((int(IMAGE_SIZE * 0.5), IMAGE_SIZE))
 ])
 
 output_transforms = transforms.Compose([
     transforms.ToTensor(),
-    transforms.Resize((IMAGE_SIZE*.5, IMAGE_SIZE))
-])  
+    transforms.Resize((int(IMAGE_SIZE * 0.5), IMAGE_SIZE))
+])
 
 augment_transforms = transforms.Compose([
     v2.ColorJitter(brightness=0.1, contrast=0.1, saturation=0.1, hue=0.1),
@@ -255,7 +348,8 @@ train_dataset = CustomDataset(
     input_transforms=input_transforms,
     output_transforms=output_transforms,
     augment_transforms=augment_transforms,
-    augment_bool=True
+    augment_bool=True,
+    contrast=CONTRAST,
 )
 
 test_dataset = CustomDataset(
@@ -264,12 +358,11 @@ test_dataset = CustomDataset(
     input_transforms=input_transforms,
     output_transforms=output_transforms,
     augment_transforms=None,
-    augment_bool=False
+    augment_bool=False,
+    contrast=CONTRAST,
 )
 
 # Create dataloaders with subset samplers for the fold
-from torch.utils.data import SubsetRandomSampler
-
 train_sampler = SubsetRandomSampler(train_idx)
 test_sampler = SubsetRandomSampler(test_idx)
 
@@ -277,12 +370,14 @@ train_dataloader = DataLoader(
     train_dataset,
     batch_size=BATCH_SIZE,
     sampler=train_sampler,
+    num_workers=NUM_WORKERS,
 )
 
 test_dataloader = DataLoader(
     test_dataset,
     batch_size=BATCH_SIZE,
     sampler=test_sampler,
+    num_workers=NUM_WORKERS,
 )
 
 print(f"Training batches: {len(train_dataloader)}")
@@ -294,18 +389,23 @@ print(f"Testing batches: {len(test_dataloader)}")
 
 if SHOW_PREVIEW or SAVE_PREVIEW:
     print("\nGenerating data preview...")
-    X_batch, y_batch = next(iter(train_dataloader))
+    X_batch, y_batch, skel_batch = next(iter(train_dataloader))
     
     fig, axes = plt.subplots(2, 4, figsize=(16, 8))
+    ax = axes.flatten()
     
-    for i in range(4):
-        axes[0, i].imshow(X_batch[i][0], cmap='gray')
-        axes[0, i].set_title(f"Input Image {i+1}")
-        axes[0, i].axis('off')
+    for i in range(8):
+        ax[i].imshow(X_batch[i][0], cmap='gray')
+        ax[i].set_title(f"Input Image {i+1}")
+        ax[i].axis('off')
         
-        axes[1, i].imshow(y_batch[i][0], cmap='gray')
-        axes[1, i].set_title(f"Segmentation Mask {i+1}")
-        axes[1, i].axis('off')
+        ax[i].imshow(y_batch[i][0], cmap='magma', alpha=0.5)
+        ax[i].set_title(f"Segmentation Mask {i+1}")
+        ax[i].axis('off')
+
+        # Overlay the tubed skeleton used by the skeleton recall term
+        skel = skel_batch[i][0].numpy()
+        ax[i].imshow(np.ma.masked_where(skel == 0, skel), cmap='cool', vmin=0, vmax=1)
     
     plt.tight_layout()
     
@@ -396,10 +496,41 @@ class CoordConvUnet(nn.Module):
         return self.base_model(x)
 
 
-def get_model(model_path=PRETRAINED_MODEL_PATH, pretrained=True):
+def load_warmstart_weights(model, weights_path):
     """
-    Instantiates the CoordConv-enhanced Unet++ segmentation model,
-    loads pretrained weights, and returns it.
+    Warm-start a model from a state_dict, skipping tensors whose shapes do
+    not match the target model (adapted from predictor/landmark.py).
+
+    The segmentation architecture is identical across families, so this is
+    normally a full load. Only when CONTRAST differs between the source
+    model and this run (grayscale vs colour input) is the first convolution
+    skipped and re-initialized.
+    """
+    state_dict = torch.load(weights_path, map_location=DEVICE, weights_only=True)
+    model_dict = model.state_dict()
+
+    # Keep every tensor whose shape matches the target model
+    filtered_dict = {
+        k: v for k, v in state_dict.items()
+        if k in model_dict and v.shape == model_dict[k].shape
+    }
+    skipped = sorted(set(state_dict) - set(filtered_dict))
+
+    model_dict.update(filtered_dict)
+    model.load_state_dict(model_dict)
+    print(f"Warm-start: loaded {len(filtered_dict)}/{len(state_dict)} tensors from {weights_path}")
+    if skipped:
+        print(f"Warm-start: skipped (shape mismatch or unknown key): {skipped}")
+
+
+def get_model(retrain=RETRAIN, retrain_weights=RETRAIN_WEIGHTS):
+    """
+    Instantiates the CoordConv-enhanced Unet++ segmentation model.
+
+    With retrain=False the encoder starts from ImageNet weights and the rest
+    of the network from random initialization. With retrain=True the model
+    is warm-started from the state_dict at retrain_weights (e.g. a model
+    trained on another insect family).
 
     Returns:
         nn.Module: Fully constructed segmentation model.
@@ -408,25 +539,20 @@ def get_model(model_path=PRETRAINED_MODEL_PATH, pretrained=True):
     base_model = smp.UnetPlusPlus(
         encoder_name="efficientnet-b0",
         encoder_weights="imagenet",
-        in_channels=3,  # 1 channel image + 2 coord channels
+        in_channels= 1 + 2,  # image channels + 2 coord channels
         classes=1       # Binary segmentation output
     )
 
     # Wrap with CoordConv layer
     model = CoordConvUnet(base_model).to(DEVICE)
 
-    if pretrained:
-        # Load pretrained weights
-        model.load_state_dict(torch.load(model_path, map_location=DEVICE))
+    if retrain:
+        load_warmstart_weights(model, retrain_weights)
 
     return model
 
 print("\nCreating segmentation model...")
-model = get_model(model_path=PRETRAINED_MODEL_PATH, pretrained=PRETRAINED_BOOL).to(DEVICE)
-
-if PRETRAINED_BOOL and PRETRAINED_MODEL_PATH and os.path.exists(PRETRAINED_MODEL_PATH):
-    print(f"Loading pretrained weights from: {PRETRAINED_MODEL_PATH}")
-    model.load_state_dict(torch.load(PRETRAINED_MODEL_PATH, map_location=DEVICE))
+model = get_model(retrain=RETRAIN, retrain_weights=RETRAIN_WEIGHTS)
 
 print(f"Model created with {sum(p.numel() for p in model.parameters())} parameters")
 
@@ -434,36 +560,37 @@ print(f"Model created with {sum(p.numel() for p in model.parameters())} paramete
 # LOSS FUNCTIONS
 # ============================================================================
 
-def skeletonize_mask(mask, threshold=0.5):
-    """Create skeleton from mask for skeleton-aware loss."""
-    # Create boolean mask
-    bool_mask = mask[0].cpu().detach().numpy() > threshold
+def skeleton_recall_loss(pred, skeleton, smooth=1e-6):
+    """
+    Skeleton Recall Loss (Kirchhoff et al. 2024, Eq. 1).
 
-    # Skeletonize
-    skeleton = skeletonize(bool_mask)
+    Soft recall of the predicted probabilities on the precomputed tubed skeleton
+    of the ground truth:
 
-    # Create tube around skeleton within original mask
-    skeleton = dilation(dilation(skeleton)) * bool_mask
+        L = 1 - sum(Y_skel * pred) / sum(Y_skel)
 
-    # Convert to tensor
-    skeleton = skeleton.astype(np.int16) > 0
+    The prediction is neither skeletonized nor thresholded. It enters as a
+    continuous probability, which is what makes the term differentiable and what
+    lets the network be pushed to cover the skeleton. Skeletonizing the prediction
+    would reintroduce the GPU-side soft skeletonization this method exists to avoid.
 
-    return torch.tensor(skeleton, dtype=torch.float32)
+    Args:
+        pred: (B, 1, H, W) probabilities, sigmoid already applied, still attached
+              to the autograd graph.
+        skeleton: (B, 1, H, W) tubed skeleton of the ground truth, from the dataset.
 
+    Returns:
+        Scalar loss in [0, 1], pooled over the batch.
+    """
+    skeleton = skeleton.to(device=pred.device, dtype=pred.dtype)
 
-def skeleton_recall_loss(pred, target, smooth=1e-6):
-    """Calculate skeleton recall loss."""
-    # Skeletonize masks
-    pred_skeleton = skeletonize_mask(pred)
-    target_skeleton = skeletonize_mask(target)
+    # Soft true positives on the skeleton
+    soft_true_positives = torch.sum(pred * skeleton)
 
-    # Calculate soft true positives
-    soft_true_positives = torch.sum((pred_skeleton * target_skeleton))
+    # Actual positives on the skeleton
+    actual_positives = torch.sum(skeleton)
 
-    # Calculate actual positives
-    actual_positives = torch.sum(target_skeleton)
-
-    # Compute soft recall
+    # Soft recall
     soft_recall_value = (soft_true_positives + smooth) / (actual_positives + smooth)
 
     return 1 - soft_recall_value
@@ -480,33 +607,86 @@ def soft_dice_loss(pred, target, smooth=1e-6):
     return 1 - dice
 
 
-def focal_loss(pred, target, gamma=2, alpha=0.25, smooth=1e-6):
-    """Calculate focal loss based on Dice coefficient."""
-    # Calculate intersection
-    intersection = (pred * target).sum()
+def binary_focal_loss(logits, target, alpha=0.5, gamma=3.0):
+    """Calculate binary focal loss from raw logits.
 
-    # Calculate Dice coefficient
-    dice = (2.0 * intersection + smooth) / (pred.sum() + target.sum() + smooth)
+    Args:
+        logits: Raw model outputs, before sigmoid.
+        target: Binary targets with values 0 or 1.
+        alpha: Weight for positive examples.
+        gamma: Focusing parameter.
+    """
+    target = target.float()
 
-    # Calculate focal loss
-    focal = -alpha * (1 - dice) ** gamma * torch.log(dice)
+    # Stable binary cross-entropy from logits
+    bce_loss = F.binary_cross_entropy_with_logits(
+        logits,
+        target,
+        reduction="none",
+    )
 
-    return focal
+    # Convert logits to probabilities of the true class
+    probabilities = torch.sigmoid(logits)
+    p_t = target * probabilities + (1 - target) * (1 - probabilities)
+
+    # Class-balancing weight
+    alpha_t = target * alpha + (1 - target) * (1 - alpha)
+
+    focal_weight = alpha_t * (1 - p_t).pow(gamma)
+
+    return (focal_weight * bce_loss).mean()
+
+def combined_loss(pred, target, skeleton, weight=SKELETON_WEIGHT):
+    """
+    Generic loss plus Skeleton Recall Loss (Kirchhoff et al. 2024, Eq. 2).
+
+        L = L_dice + weight * L_SkelRecall
+
+    Args:
+        pred: raw model output (logits).
+        target: ground truth mask.
+        skeleton: tubed skeleton of the ground truth, from the dataset.
+    """
+
+    probs = torch.sigmoid(pred)                      
+
+    general_loss = binary_focal_loss(pred, target)   
+
+    general_loss = general_loss + soft_dice_loss(probs, target)
+
+    skeleton_loss = skeleton_recall_loss(probs, skeleton)
+
+    return general_loss + weight * skeleton_loss
 
 
-def combined_loss(pred, target, alpha):
-    """Combined loss function with focal and skeleton recall components."""
-    # Apply sigmoid activation
-    pred = torch.sigmoid(pred)
+# ----------------------------------------------------------------------------
+# Gradient sanity check
+#
+# The earlier implementation skeletonized the prediction, which detached it from
+# the autograd graph and silently reduced the skeleton term to a constant. This
+# check fails loudly if that ever happens again.
+# ----------------------------------------------------------------------------
 
-    # Calculate general loss (focal)
-    general_loss = focal_loss(pred, target)
+def _check_loss_is_differentiable():
+    """Verify that the skeleton term contributes a non-zero gradient."""
+    torch.manual_seed(0)
+    logits = torch.zeros(2, 1, 16, 16, requires_grad=True)
+    target = torch.zeros(2, 1, 16, 16)
+    target[:, :, 6:10, :] = 1.0
+    skeleton = torch.zeros(2, 1, 16, 16)
+    skeleton[:, :, 7:9, :] = 1.0
 
-    # Calculate skeleton recall loss
-    skeleton_loss = skeleton_recall_loss(pred, target)
+    # Skeleton term alone, so the Dice gradient cannot mask a dead skeleton term
+    loss = skeleton_recall_loss(torch.sigmoid(logits), skeleton)
+    assert loss.requires_grad, "skeleton_recall_loss is detached from the graph"
+    loss.backward()
+    grad_on_skeleton = logits.grad[skeleton > 0].abs().sum().item()
+    assert grad_on_skeleton > 0, "skeleton_recall_loss produces no gradient"
+    print(f"Loss check: skeleton term is differentiable "
+          f"(gradient mass on skeleton = {grad_on_skeleton:.4f})")
 
-    # Combine losses
-    return alpha * general_loss + (1 - alpha) * skeleton_loss
+
+_check_loss_is_differentiable()
 
 
 # ============================================================================
@@ -519,8 +699,8 @@ def lr_lambda(current_epoch):
         # Linear warm-up
         return WARMUP_FACTOR + (1 - WARMUP_FACTOR) * (current_epoch / WARMUP_EPOCHS)
     else:
-        # Cosine decay
-        progress = (current_epoch - WARMUP_EPOCHS) / (EPOCHS - WARMUP_EPOCHS)
+        # Cosine decay (max() guards against division by zero when EPOCHS == WARMUP_EPOCHS)
+        progress = (current_epoch - WARMUP_EPOCHS) / max(1, EPOCHS - WARMUP_EPOCHS)
         return 0.5 * (1 + math.cos(math.pi * progress))
 
 
@@ -540,28 +720,30 @@ def train_loop(dataloader, model, epoch):
     total_soft_recall_loss = 0
     total_batches = len(dataloader)
 
-    for batch, (X, y) in enumerate(dataloader):
+    for batch, (X, y, skel) in enumerate(dataloader):
         # Move to device
         X = X.to(DEVICE)
         y = y.to(DEVICE)
+        skel = skel.to(DEVICE)
 
         # Forward pass
         pred = model(X)
-        loss = combined_loss(pred, y, alpha=ALPHA)
+        loss = combined_loss(pred, y, skel, weight=SKELETON_WEIGHT)
 
         # Backpropagation
         loss.backward()
         optimizer.step()
         optimizer.zero_grad()
 
-        # Calculate metrics
-        pred = torch.sigmoid(pred)
+        # Calculate metrics (no_grad, so the running sums do not retain the graph)
+        with torch.no_grad():
+            pred = torch.sigmoid(pred)
 
-        total_loss += loss.item()
-        tp, fp, fn, tn = smp.metrics.get_stats(pred > 0.5, y > 0.5, mode='binary')
-        total_IoU += smp.metrics.iou_score(tp, fp, fn, tn).mean()
-        total_soft_dice_loss += soft_dice_loss(pred, y)
-        total_soft_recall_loss += skeleton_recall_loss(pred, y)
+            total_loss += loss.item()
+            tp, fp, fn, tn = smp.metrics.get_stats(pred > 0.5, y > 0.5, mode='binary')
+            total_IoU += smp.metrics.iou_score(tp, fp, fn, tn).mean()
+            total_soft_dice_loss += soft_dice_loss(pred, y)
+            total_soft_recall_loss += skeleton_recall_loss(pred, skel)
 
     # Average metrics
     avg_loss = total_loss / total_batches
@@ -585,14 +767,15 @@ def test_loop(dataloader, model, epoch):
     total_batches = len(dataloader)
 
     with torch.no_grad():
-        for batch, (X, y) in enumerate(dataloader):
+        for batch, (X, y, skel) in enumerate(dataloader):
             # Move to device
             X = X.to(DEVICE)
             y = y.to(DEVICE)
+            skel = skel.to(DEVICE)
 
             # Forward pass
             pred = model(X)
-            loss = combined_loss(pred, y, alpha=ALPHA)
+            loss = combined_loss(pred, y, skel, weight=SKELETON_WEIGHT)
 
             # Calculate metrics
             pred = torch.sigmoid(pred)
@@ -601,7 +784,7 @@ def test_loop(dataloader, model, epoch):
             tp, fp, fn, tn = smp.metrics.get_stats(pred > 0.5, y > 0.5, mode='binary')
             total_IoU += smp.metrics.iou_score(tp, fp, fn, tn).mean()
             total_soft_dice_loss += soft_dice_loss(pred, y)
-            total_soft_recall_loss += skeleton_recall_loss(pred, y)
+            total_soft_recall_loss += skeleton_recall_loss(pred, skel)
 
     # Average metrics
     avg_loss = total_loss / total_batches
@@ -663,12 +846,13 @@ def evaluate_model(dataloader, model):
     total_batches = len(dataloader)
 
     with torch.no_grad():
-        for batch, (X, y) in enumerate(dataloader):
+        for batch, (X, y, skel) in enumerate(dataloader):
             X = X.to(DEVICE)
             y = y.to(DEVICE)
+            skel = skel.to(DEVICE)
 
             pred = model(X)
-            loss = combined_loss(pred, y, alpha=ALPHA)
+            loss = combined_loss(pred, y, skel, weight=SKELETON_WEIGHT)
 
             pred = torch.sigmoid(pred)
 
@@ -676,7 +860,7 @@ def evaluate_model(dataloader, model):
             tp, fp, fn, tn = smp.metrics.get_stats(pred > 0.5, y > 0.5, mode='binary')
             total_IoU += smp.metrics.iou_score(tp, fp, fn, tn).mean()
             total_soft_dice_loss += soft_dice_loss(pred, y)
-            total_soft_recall_loss += skeleton_recall_loss(pred, y)
+            total_soft_recall_loss += skeleton_recall_loss(pred, skel)
 
     avg_loss = total_loss / total_batches
     avg_dice = total_soft_dice_loss / total_batches
@@ -713,12 +897,12 @@ if SHOW_PREVIEW or SAVE_PREVIEW:
     print("\nGenerating prediction visualization...")
     
     model.eval()
-    test_input, ground_truth = next(iter(test_dataloader))
+    test_input, ground_truth, _ = next(iter(test_dataloader))
     test_output = model(test_input.to(DEVICE))
 
-    fig, ax = plt.subplots(4, 4, figsize=(12, 12))
+    fig, ax = plt.subplots(8, 4, figsize=(12, 12))
     
-    for i in range(min(4, len(test_input))):
+    for i in range(min(8, len(test_input))):
         ax[i][0].imshow(test_input[i][0], cmap='gray')
         ax[i][0].set_title("Input Image")
         ax[i][0].axis('off')

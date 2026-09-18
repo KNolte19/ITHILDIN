@@ -27,7 +27,7 @@ import utils
 from config_loader import AVAILABLE_FAMILIES
 
 # Initialize background removal session
-bgremove_session = new_session("u2netp")
+bgremove_session = new_session()
 
 # Flask app configuration
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))

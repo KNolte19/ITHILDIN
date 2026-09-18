@@ -47,7 +47,7 @@ training/
 
 - [ ] Run the image processing script to align and normalize images:
     ```bash
-    python training/generate_landmark_data.py --experiment example --n-landmarks 14 --process-only
+    python training/generate_landmark_data.py --experiment example --n-landmarks 15 --process-only
     ```
 
 - [ ] Confirm that `training/example/landmark/image_processed/` contains processed images
@@ -61,7 +61,7 @@ training/
 
 - [ ] Run the script to generate the .npy arrays for training:
     ```bash
-    python training/generate_landmark_data.py --experiment example --n-landmarks 14 --arrays-only
+    python training/generate_landmark_data.py --experiment example --n-landmarks 15 --arrays-only
     ```
 
 - [ ] Confirm that the following files exist in `training/example/`:
@@ -110,5 +110,34 @@ If the script reports errors, check:
 Alternatively you can also use the Colab notebook for training the landmark model. We provided the already generated arrays and pretrained models in the Google Drive folder, so you can directly run the training cells without having to prepare your own data first. Note that the dataset there are larger to give you a better idea of the training process and expected performance, but you can also replace those with your own data by following the same data scheme as the example dataset.
 
 - [Train Landmark Model](https://drive.google.com/drive/folders/1_rAI4mhnU5WG1cFDbFC4SGefEG_6-bmL?usp=share_link)
+
+---
+
+## Contrast Processing (CONTRAST)
+
+The training script mirrors the deployment pipeline, which feeds the landmark model and the segmentation model separately processed images. There are therefore two settings in the configuration section:
+
+- `CONTRAST` — the image the **landmark model** sees. Deployment always uses `"Soft"` for the landmark model, so leave this at `"Soft"`.
+- `SEGMENTATION_CONTRAST` — the image fed to the frozen **segmentation model** that supplies the wing mask. This must match both the `CONTRAST` that `SEGMENTATION_WEIGHTS` was trained with and the family's `segmentation_contrast` entry in `config_loader.py` (default `"Soft"`).
+
+Both accept `"Soft"` (CLAHE clip 0.1), `"Strong"` (CLAHE clip 0.6), or `None` (no CLAHE/median filtering, 3-channel colour image). Input layers are sized automatically. With the default configuration both are `"Soft"`, and the image is processed only once.
+
+## Transfer Learning (RETRAIN)
+
+Both the local script and the Colab notebook can warm-start the landmark model from an already trained model instead of training from scratch. This is especially useful for the landmark model: wing landmark patterns are similar across insect families, so starting from an existing model usually converges faster and needs far fewer annotated images.
+
+In the configuration section, set:
+
+```python
+RETRAIN = True
+RETRAIN_WEIGHTS = "./training/models_psycho/landmark_weights_fold-0_data_psycho.pth"
+```
+
+- `RETRAIN = False` (default): the Hourglass model is trained from random initialization.
+- `RETRAIN = True`: all layers are initialized from the state_dict at `RETRAIN_WEIGHTS`. The loading is shape-aware: if the source model was trained with a different number of landmarks (e.g. mosquito 17, psychodidae 12, tsetse 11, drosophila 14), only the final output head is skipped and re-initialized, and the script prints exactly which tensors were skipped.
+
+Trained landmark weights for several families ship in `training/models_mosquito/`, `training/models_psycho/`, `training/models_tsetse/`, and `training/models_drosophila/`.
+
+Note that the trained segmentation model (`SEGMENTATION_WEIGHTS`) is a separate, mandatory input: it provides the wing mask channel and is never trained by the landmark script.
 
 ---

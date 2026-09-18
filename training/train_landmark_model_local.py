@@ -10,12 +10,9 @@ Author: ITHILDIN Project
 """
 
 import os
-import sys
 import torch
 import math
-import json
 import numpy as np
-import pandas as pd
 import matplotlib.pyplot as plt
 import skimage as ski
 import albumentations as A
@@ -29,51 +26,87 @@ import torch.nn.functional as F
 import segmentation_models_pytorch as smp
 
 # ============================================================================
+# ENVIRONMENT & DATA LOCATION
+# THIS IS THE ONLY SECTION THAT DIFFERS BETWEEN THE LOCAL AND COLAB VERSION
+# ============================================================================
+
+EXPERIMENT = "data_psycho"  # Experiment name (should match data directory)
+DATA_PATH = "./training/{}/".format(EXPERIMENT)  # Path to training data directory (relative to repo root)
+OUTPUT_DIR = "./training/{}/".format(EXPERIMENT)  # Directory to save trained models
+NUM_WORKERS = 0  # DataLoader workers (0 is safest on macOS/MPS)
+
+# ============================================================================
 # CONFIGURATION PARAMETERS - Modify these for your experiment
 # ============================================================================
 
-# Experiment Settings
-EXPERIMENT = "example"  # Experiment name (should match data directory)
-DATA_PATH = "./training/example/"  # Path to training data directory (relative to repo root)
-
 # Model Architecture Parameters
-N_LANDMARKS = 14  # Number of landmarks to detect
+N_LANDMARKS = 12  # Number of landmarks to detect (must match the annotation CSV)
 HG_BLOCKS = 4  # Number of Hourglass blocks
 
 # Training Hyperparameters
 LEARNING_RATE = 1e-4  # Initial learning rate
-EPOCHS = 16  # Number of training epochs
+EPOCHS = 32  # Number of training epochs
 BATCH_SIZE = 4  # Batch size for training
 IMAGE_HEIGHT, IMAGE_WIDTH = 240, 480  # Input image dimensions
 
+# Image Processing Settings
+# Options for both settings: "Soft" (CLAHE clip 0.1), "Strong" (CLAHE clip 0.6),
+# None (no CLAHE/median filtering, 3-channel colour image).
+#
+# CONTRAST is the image the landmark model itself sees. Deployment always feeds
+# the landmark model a "Soft" image, so leave this at "Soft".
+CONTRAST = None
+
 # Loss Function Parameters
-ALPHA = 0.5  # Weight balance between different loss components
+ALPHA = 0.5  # Weight balance: ALPHA * focal loss + (1 - ALPHA) * Adaptive Wing loss
+
+# Adaptive Wing Loss parameters (Wang et al. 2019, arXiv:1904.07399)
+AWING_OMEGA = 14.0    # Scale of the logarithmic regime
+AWING_THETA = 0.5     # Error threshold between the logarithmic and linear regime
+AWING_EPSILON = 1.0   # Curvature of the logarithmic regime
+AWING_ALPHA = 2.1     # Exponent; must stay above the maximum target value (1.0)
+AWING_USE_WLM = True  # Apply the paper's Weighted Loss Map (Sec. 4.5)
+AWING_W = 10.0        # Loss map weight: loss * (W * M + 1)
+AWING_WLM_THRESHOLD = 0.2  # Threshold on the 3x3 grey-dilated target that defines M
 
 # Learning Rate Scheduler Parameters
-WARMUP_EPOCHS = 8  # Will be auto-calculated as 25% of total epochs if None
-WARMUP_FACTOR = 0.05  # Starting learning rate multiplier for warmup
+WARMUP_EPOCHS = None  # Will be auto-calculated as 25% of total epochs if None
+WARMUP_FACTOR = 0.1  # Starting learning rate multiplier for warmup
 
 # Cross-Validation Settings
 K_FOLDS = 5  # Number of folds for cross-validation
 FOLD = 0  # Which fold to train on (0 to K_FOLDS-1)
 
-# Model Paths
-PRETRAINED_BOOL = True
-PRETRAINED_SEGMENT_MODEL_PATH = f"./training/{EXPERIMENT}/segmentation_fold-0.pth"  # Path to pretrained segmentation model weights (None to skip)
-OUTPUT_DIR = "./training/example/"  # Directory to save trained models
+# Segmentation Model (required input to the landmark pipeline)
+# The frozen segmentation model provides the wing mask channel; train it first
+# with train_segment_model or point this at existing family weights.
+SEGMENTATION_WEIGHTS = os.path.join(DATA_PATH, "segmentation_weights_fold-0.pth")
+
+# Transfer Learning Settings
+RETRAIN = True  # True: warm-start the Hourglass from RETRAIN_WEIGHTS.
+                 # False: train from random initialization.
+# Weights trained on another insect family can be used as well: layers whose
+# shapes do not match (i.e. the output head when N_LANDMARKS differs) are
+# skipped automatically.
+RETRAIN_WEIGHTS = "./training/models_mosquito/mosquito_landmark_weights_fold-1.pth"  
 
 # Visualization Settings
-SHOW_PREVIEW = False  # Set to True to display training data preview
+SHOW_PREVIEW = True  # Set to True to display training data preview
 SAVE_PREVIEW = True  # Set to True to save preview images
 
 DEVICE = None  # Device to use for training (auto-detect if None)
+
 # ============================================================================
 # SETUP
 # ============================================================================
 
+# Seed RNGs for reproducibility (KFold uses its own random_state=42 below)
+torch.manual_seed(42)
+np.random.seed(42)
+
 # Auto-calculate warmup epochs if not specified
 if WARMUP_EPOCHS is None:
-    WARMUP_EPOCHS = np.ceil(EPOCHS * 0.25)
+    WARMUP_EPOCHS = int(np.ceil(EPOCHS * 0.25))
 
 # Auto-detect device if not specified
 if DEVICE is None:
@@ -82,9 +115,6 @@ if DEVICE is None:
         else "mps" if torch.backends.mps.is_available()
         else "cpu"
     )
-
-DEVICE = "cpu"
-torch.device(DEVICE)
 
 print(f"Using {DEVICE} device")
 
@@ -97,9 +127,13 @@ print(f"{'='*60}")
 print(f"Experiment: {EXPERIMENT}")
 print(f"Data Path: {DATA_PATH}")
 print(f"N Landmarks: {N_LANDMARKS}")
+print(f"Contrast: {CONTRAST} (landmark)")
 print(f"Epochs: {EPOCHS}, Batch Size: {BATCH_SIZE}")
 print(f"Learning Rate: {LEARNING_RATE}")
-print(f"Fold: {FOLD}/{K_FOLDS}")
+print(f"Fold: {FOLD} (of {K_FOLDS} folds, 0-indexed)")
+print(f"Loss: {ALPHA} * focal + {1 - ALPHA} * AdaptiveWing "
+      f"(WLM {'on, W=' + str(AWING_W) if AWING_USE_WLM else 'off'})")
+print(f"Retrain from existing weights: {RETRAIN}")
 print(f"Output Directory: {OUTPUT_DIR}")
 print(f"{'='*60}\n")
 
@@ -173,32 +207,58 @@ class CustomDataset(Dataset):
 
     def minmax_scale_per_layer(self, tensor):
         """Scale each channel independently to [0, 1]."""
+        if tensor.dim() != 3:
+            raise ValueError("minmax_scale_per_layer expects a tensor with shape (C, H, W)")
         C = tensor.shape[0]
         scaled = torch.zeros_like(tensor)
         for c in range(C):
             channel = tensor[c]
-            min_val = channel.min()
-            max_val = channel.max()
-            if max_val - min_val > 1e-8:
+            min_val = float(channel.min())
+            max_val = float(channel.max())
+            if max_val > min_val:
                 scaled[c] = (channel - min_val) / (max_val - min_val)
             else:
-                scaled[c] = channel
+                scaled[c] = torch.zeros_like(channel)
         return scaled
 
-    def CLAHE_transform(self, image_tensor):
-        """Apply CLAHE (Contrast Limited Adaptive Histogram Equalization)."""
-        # Reduce dimension
-        image = torch.mean(image_tensor, dim=0).numpy()
+    def contrast_transform(self, image, contrast):
+        """
+        Apply the given contrast enhancement.
+
+        Mirrors CLAHE() / transform_image() in transform/image_processing.py:
+        - "Soft": grayscale + CLAHE (clip_limit=0.1, nbins=128) + median filter
+        - "Strong": grayscale + CLAHE (clip_limit=0.6, nbins=48) + median filter
+        - None: no processing, the image stays a 3-channel colour image
+
+        Returns a (H, W) grayscale tensor, or the (3, H, W) input for None.
+        """
         
+        # Reduce dimension
+        image = torch.mean(image, dim=0).numpy()
+
         # Apply CLAHE
-        clahe_image = ski.exposure.equalize_adapthist(image, clip_limit=.1, nbins=128)
+        if contrast == "Soft" or contrast==None:
+            clahe_image = ski.exposure.equalize_adapthist(image, clip_limit=0.1, nbins=128)
+        elif contrast == "Strong":
+            clahe_image = ski.exposure.equalize_adapthist(image, clip_limit=0.6, nbins=48)
+        else:
+            raise ValueError("Invalid contrast option. Must be None, 'Soft', or 'Strong'.")
+
+        if contrast is None:
+            return torch.tensor(clahe_image, dtype=torch.float32)
 
         # Use median filter to reduce noise
         clahe_image = ski.filters.median(clahe_image, ski.morphology.disk(2))
 
         return torch.tensor(clahe_image, dtype=torch.float32)
 
-    def geo_transforms(self, image: torch.Tensor, heatmap: torch.Tensor, mask: torch.Tensor = None):
+    def apply_contrast_and_mask(self, image, contrast, mask):
+        """Apply contrast enhancement and zero everything outside the wing mask."""
+        result = self.contrast_transform(image, contrast)
+        result[~mask] = 0.0
+        return result.unsqueeze(0)  # (1, H, W) grayscale
+
+    def geo_transforms(self, image: torch.Tensor, heatmap: torch.Tensor, mask: torch.Tensor):
         # Random rotation angle between -5 and 5 degrees
         angle = float(torch.empty(1).uniform_(-5, 5).item())
 
@@ -248,18 +308,15 @@ class CustomDataset(Dataset):
 
         # Smooth Landmarks and weights with gaussian blur
         # gaussian_blur accepts (C,H,W) tensors
-        heatmap = TF.gaussian_blur(heatmap, kernel_size=(7, 7), sigma=(13.0,))
-        weight = TF.gaussian_blur(weight, kernel_size=(7, 7), sigma=(13.0,))
+        heatmap = TF.gaussian_blur(heatmap, kernel_size=(7, 7), sigma=(2,))
+        weight = TF.gaussian_blur(weight, kernel_size=(7, 7), sigma=(2,))
 
-        # Grayscale + CLAHE transform (returns (H, W))
+        # Contrast enhancement, then zero the background (as transform_image does).
+        # The landmark model and the frozen segmentation model can use different
+        # contrasts, mirroring deployment; when they match, do the work once.
         image = torch.clamp(image, min=0.0, max=1.0)
-        image_gray = self.CLAHE_transform(image)
-
-        # set all values outside the mask to 0
-        image_gray[~mask] = 0.0
-
-        # add channel dimension back -> (1, H, W)
-        image_out = image_gray.unsqueeze(0)
+        image_out = self.apply_contrast_and_mask(image, CONTRAST, mask)
+        image_seg = self.apply_contrast_and_mask(image, CONTRAST, mask)
 
         # Normalize heatmap and weight per-channel
         heatmap = self.minmax_scale_per_layer(heatmap)
@@ -269,7 +326,7 @@ class CustomDataset(Dataset):
         heatmap = torch.clamp(heatmap, min=0.0, max=1.0)
         weight = torch.clamp(weight, min=0.0, max=1.0)
 
-        return (image_out, heatmap, weight, path)
+        return (image_out, image_seg, heatmap, weight, path)
 
 # ============================================================================
 # DATA AUGMENTATION
@@ -317,9 +374,9 @@ test_dataset = CustomDataset(
 
 # Create dataloaders
 train_dataloader = DataLoader(train_dataset, batch_size=BATCH_SIZE,
-                             shuffle=True)
+                             shuffle=True, num_workers=NUM_WORKERS)
 test_dataloader = DataLoader(test_dataset, batch_size=BATCH_SIZE,
-                            shuffle=False)
+                            shuffle=False, num_workers=NUM_WORKERS)
 
 print(f"Training batches: {len(train_dataloader)}")
 print(f"Testing batches: {len(test_dataloader)}")
@@ -333,11 +390,22 @@ if SHOW_PREVIEW or SAVE_PREVIEW:
     fig, axes = plt.subplots(1, 4, figsize=(18, 4))
     ax = axes.ravel()
 
-    image_batch, heatmap_batch, weight_batch, path_batch = next(iter(train_dataloader))
+    image_batch, image_seg_batch, heatmap_batch, weight_batch, path_batch = next(iter(train_dataloader))
+
+    # Diagnostic: Adaptive Wing keys on the target intensity through the exponent
+    # (alpha - y), so the target peak has to be graded rather than flat. A plateau
+    # also makes peak_local_max ambiguous in landmark_pred_dist().
+    peak_px = [int((c >= 0.99 * c.max()).sum()) for c in heatmap_batch[0]]
+    print(f"Target heatmap check: pixels at >=99% of channel max -> "
+          f"min {min(peak_px)}, median {int(np.median(peak_px))}, max {max(peak_px)}")
+    if np.median(peak_px) > 4:
+        print("  WARNING: the targets have a flat top. TF.gaussian_blur(kernel_size=(7, 7), "
+              "sigma=(13.0,)) is a 7x7 box filter in practice (centre/corner weight ratio "
+              "1.06), not a Gaussian. Reduce sigma to about 2.0 for a graded peak.")
 
     for i in range(4):
         image = image_batch.numpy()[i][0]
-        image = ski.transform.resize(image, (240, 480), anti_aliasing=False, order=1)
+        image = ski.transform.resize(image, (IMAGE_HEIGHT, IMAGE_WIDTH), anti_aliasing=False, order=1)
         heatmap = np.sum(heatmap_batch.numpy()[i], axis=0)
 
         ax[i].imshow(image, cmap='gray')
@@ -483,49 +551,175 @@ class Hourglass(nn.Module):
 # ============================================================================
 
 class AdaptiveWingLoss(torch.nn.Module):
-    """Adaptive Wing Loss for robust landmark detection."""
-    def __init__(self, omega=14, theta=0.5, epsilon=1, alpha=2.1):
-        super(AdaptiveWingLoss, self).__init__()
-        self.omega = omega
-        self.theta = theta
-        self.epsilon = epsilon
-        self.alpha = alpha
+    """
+    Adaptive Wing Loss for heatmap regression (Wang et al. 2019, arXiv:1904.07399).
 
-    def forward(self, pred, target, weight=None):
+        AWing(y, y_hat) = omega * ln(1 + |(y - y_hat) / epsilon| ^ (alpha - y))   if |y - y_hat| < theta
+                          A * |y - y_hat| - C                                      otherwise
+
+    A and C are chosen so the two branches meet with matching value and slope at
+    theta, which is what keeps the loss C1:
+
+        A = omega * (1 / (1 + (theta/epsilon)^(alpha-y))) * (alpha-y) * (theta/epsilon)^(alpha-y-1) / epsilon
+        C = theta * A - omega * ln(1 + (theta/epsilon)^(alpha-y))
+
+    The exponent (alpha - y) is what makes the loss adaptive: it is close to 2 on
+    background pixels, where the loss then behaves like MSE and tolerates small
+    errors, and smaller on peak pixels, where the loss approaches L1 and keeps a
+    near-constant gradient on small errors.
+
+    Two deviations from the widely circulated third-party implementation
+    (elliottzheng/AdaptiveWingLoss) are corrected here. The official repository
+    (protossw512/AdaptiveWingLoss) only ships evaluation code, not the loss.
+
+    1. The logarithmic branch divides the error by EPSILON, not by OMEGA. Dividing
+       by omega while deriving A and C from epsilon breaks the continuity
+       construction: the loss jumps by a factor of ~230 across theta at y = 0, and
+       the sub-threshold branch is suppressed by roughly two orders of magnitude,
+       which is where nearly all pixels sit after the first epochs.
+    2. The loss is evaluated elementwise instead of on boolean-masked vectors, so
+       the Weighted Loss Map of Sec. 4.5 can be applied per pixel.
+
+    Requires targets in [0, 1]; AWING_ALPHA must exceed the largest target value.
+    """
+
+    def __init__(self, omega=AWING_OMEGA, theta=AWING_THETA, epsilon=AWING_EPSILON,
+                 alpha=AWING_ALPHA, W=AWING_W, wlm_threshold=AWING_WLM_THRESHOLD):
+        super(AdaptiveWingLoss, self).__init__()
+        self.omega = omega                  # Scaling parameter for the logarithmic term
+        self.theta = theta                  # Threshold between the log and linear regime
+        self.epsilon = epsilon              # Curvature of the logarithmic term
+        self.alpha = alpha                  # Exponent controlling sensitivity to the target value
+        self.W = W                          # Weight of the loss map
+        self.wlm_threshold = wlm_threshold  # Threshold defining the loss map
+
+    def loss_map(self, pred, target):
+        """Per-pixel Adaptive Wing Loss, shape (B, C, H, W)."""
+        delta = (target - pred).abs()
+        expo = self.alpha - target
+
+        # Logarithmic regime, for errors below theta
+        loss1 = self.omega * torch.log1p(torch.pow(delta / self.epsilon, expo))
+
+        # Linear regime, for errors at or above theta
+        A = self.omega * (1.0 / (1.0 + torch.pow(self.theta / self.epsilon, expo))) * expo * \
+            torch.pow(self.theta / self.epsilon, expo - 1.0) / self.epsilon
+        C = self.theta * A - self.omega * torch.log1p(torch.pow(self.theta / self.epsilon, expo))
+
+        return torch.where(delta < self.theta, loss1, A * delta - C)
+
+    def weight_map(self, target):
+        """
+        Weighted Loss Map M (Wang et al. 2019, Sec. 4.5).
+
+        M is 1 wherever a 3x3 grey dilation of the ground truth heatmap exceeds
+        the threshold, and 0 elsewhere. max_pool2d with kernel 3, stride 1 and
+        padding 1 is exactly a 3x3 grey dilation. The map is computed per channel,
+        so each landmark channel is weighted on its own neighbourhood only.
+        """
+        dilated = F.max_pool2d(target, kernel_size=3, stride=1, padding=1)
+        return (dilated > self.wlm_threshold).float()
+
+    def forward(self, pred, target, mask=None):
         """
         Args:
-            pred: Predicted heatmaps (B, C, H, W)
-            target: Target heatmaps (B, C, H, W)
-            weight: Optional weight map (B, 1, H, W)
+            pred: Predicted heatmaps (B, C, H, W), in [0, 1]
+            target: Target heatmaps (B, C, H, W), in [0, 1]
+            mask: Optional loss map M (B, C, H, W). Pass None for the unweighted loss.
         """
-        delta = (target - pred).abs()
+        loss = self.loss_map(pred, target)
 
-        A = self.omega * (
-            1 / (1 + torch.pow(self.theta / self.epsilon,
-                              self.alpha - target))
-        ) * (self.alpha - target) * torch.pow(
-            self.theta / self.epsilon, self.alpha - target - 1
-        ) * (1 / self.epsilon)
+        # Weighted Loss Map: loss * (W * M + 1)
+        if mask is not None:
+            loss = loss * (self.W * mask + 1.0)
 
-        C = self.theta * A - self.omega * torch.log(
-            1 + torch.pow(self.theta / self.epsilon, self.alpha - target)
-        )
-
-        losses = torch.where(
-            delta < self.theta,
-            self.omega * torch.log(
-                1 + torch.pow(delta / self.epsilon, self.alpha - target)
-            ),
-            A * delta - C,
-        )
-
-        if weight is not None:
-            losses = losses * weight
-
-        return losses.mean()
+        return loss.mean()
 
 
-custom_loss = AdaptiveWingLoss()
+AdapWingLoss = AdaptiveWingLoss()
+
+
+def weighted_focal_loss(pred, target, weight, gamma=2, alpha=0.25, smooth=1e-6):
+    """
+    Focal loss based on a weighted Dice coefficient per heatmap channel.
+
+    The spatial axes are reduced with dim=(-2, -1) so the Dice is computed per
+    channel for both (C, H, W) and (B, C, H, W) inputs. The previous dim=[1, 2]
+    reduced (C, H) on the batched tensors that custom_loss actually passes,
+    producing one Dice per image column rather than per landmark channel.
+    """
+    # Compute per-channel weighted sums over the spatial axes
+    intersection = (pred * target * weight).sum(dim=(-2, -1))
+    weighted_pred_sum = (pred * weight).sum(dim=(-2, -1))
+    weighted_target_sum = (target * weight).sum(dim=(-2, -1))
+
+    # Compute a weighted Dice coefficient per channel
+    dice = (2. * intersection + smooth) / (weighted_pred_sum + weighted_target_sum + smooth)
+
+    # Now compute the focal loss based on the dice coefficient
+    loss = -alpha * (1 - dice) ** gamma * torch.log(dice)
+
+    # Return the average loss over channels
+    return loss.mean()
+
+
+def custom_loss(pred, target, weight, alpha=ALPHA):
+    """
+    Combined landmark loss: alpha * focal + (1 - alpha) * Adaptive Wing.
+
+    The two terms use different weightings on purpose. The focal term keeps the
+    dataset's `weight` map (the summed heatmap over all channels). The Adaptive
+    Wing term uses the paper's per-channel loss map, derived from the target
+    inside the loss, so a landmark channel is not up-weighted at the locations of
+    the other eleven landmarks.
+    """
+    # Apply non-linear activation to the prediction.
+    # Adaptive Wing assumes predictions on the same [0, 1] scale as the target.
+    pred = torch.sigmoid(pred)
+
+    # Calculate Adaptive Wing Loss, with the Weighted Loss Map
+    wlm = AdapWingLoss.weight_map(target) if AWING_USE_WLM else None
+    WingLoss = AdapWingLoss(pred, target, wlm)
+
+    # Calculate Focal Loss
+    FocalLoss = weighted_focal_loss(pred, target, weight)
+
+    # Combine the losses
+    return alpha * FocalLoss + (1 - alpha) * WingLoss
+
+
+# ----------------------------------------------------------------------------
+# Loss sanity checks
+#
+# The previous implementation was discontinuous at theta and suppressed the
+# sub-threshold regime. These checks fail loudly if either returns.
+# ----------------------------------------------------------------------------
+
+def _check_adaptive_wing_loss():
+    """Verify continuity at theta, finiteness, and a non-zero gradient."""
+    delta = torch.linspace(0.0, 1.0, 20001)
+    for y_val in (0.0, 0.5, 1.0):
+        y = torch.full_like(delta, y_val)
+        loss = AdapWingLoss.loss_map(y - delta, y)      # prediction below target by delta
+        assert torch.isfinite(loss).all(), f"non-finite Adaptive Wing loss at y={y_val}"
+        step = (loss[1:] - loss[:-1]).abs().max().item()
+        assert step < 0.01, (f"Adaptive Wing loss is discontinuous at y={y_val} "
+                             f"(max step {step:.3f}); check the epsilon/omega term")
+
+    # Gradient must survive to the logits
+    logits = torch.zeros(1, 2, 8, 8, requires_grad=True)
+    target = torch.zeros(1, 2, 8, 8)
+    target[:, :, 3:5, 3:5] = 1.0
+    weight = target.clone()
+    loss = custom_loss(logits, target, weight)
+    assert loss.requires_grad, "custom_loss is detached from the graph"
+    loss.backward()
+    assert torch.isfinite(logits.grad).all() and logits.grad.abs().sum() > 0
+    print(f"Loss check: Adaptive Wing is continuous at theta={AWING_THETA} and "
+          f"differentiable (total |grad| = {logits.grad.abs().sum().item():.4f})")
+
+
+_check_adaptive_wing_loss()
 
 # ============================================================================
 # HELPER FUNCTIONS
@@ -690,10 +884,11 @@ class CoordConvUnet(nn.Module):
         return self.base_model(x)
 
 
-def get_segmentation_model(model_path=PRETRAINED_SEGMENT_MODEL_PATH, pretrained=True):
+def get_segmentation_model(weights_path=SEGMENTATION_WEIGHTS):
     """
-    Instantiates the CoordConv-enhanced Unet++ segmentation model,
-    loads pretrained weights, and returns it.
+    Instantiates the CoordConv-enhanced Unet++ segmentation model and loads
+    the trained weights. The segmentation model is a fixed input to the
+    landmark pipeline: it is kept in eval mode and never trained here.
 
     Returns:
         nn.Module: Fully constructed segmentation model.
@@ -702,51 +897,46 @@ def get_segmentation_model(model_path=PRETRAINED_SEGMENT_MODEL_PATH, pretrained=
     base_model = smp.UnetPlusPlus(
         encoder_name="efficientnet-b0",
         encoder_weights="imagenet",
-        in_channels=3,  # 1 channel image + 2 coord channels
+        in_channels=1 + 2,  # image channels + 2 coord channels
         classes=1       # Binary segmentation output
     )
 
     # Wrap with CoordConv layer
     segmentation_model = CoordConvUnet(base_model).to(DEVICE)
 
-    if pretrained:
-        # Load pretrained weights
-        segmentation_model.load_state_dict(torch.load(model_path, map_location=DEVICE, weights_only=True))
+    # Load trained segmentation weights (state_dict)
+    print(f"Loading segmentation weights from: {weights_path}")
+    segmentation_model.load_state_dict(
+        torch.load(weights_path, map_location=DEVICE, weights_only=True)
+    )
 
     return segmentation_model
 
-print("\nCreating segmentation model...")
-segmentation_model = get_segmentation_model(model_path=PRETRAINED_SEGMENT_MODEL_PATH, pretrained=PRETRAINED_BOOL).to(DEVICE)
-
-if PRETRAINED_BOOL and PRETRAINED_SEGMENT_MODEL_PATH and os.path.exists(PRETRAINED_SEGMENT_MODEL_PATH):
-    print(f"Loading pretrained weights from: {PRETRAINED_SEGMENT_MODEL_PATH}")
-    segmentation_model.load_state_dict(torch.load(PRETRAINED_SEGMENT_MODEL_PATH, map_location=DEVICE, weights_only=True))
-
-print(f"Model created with {sum(p.numel() for p in segmentation_model.parameters())} parameters")
+segmentation_model = get_segmentation_model(weights_path=SEGMENTATION_WEIGHTS)
+print(f"Segmentation model loaded with {sum(p.numel() for p in segmentation_model.parameters())} parameters")
 
 segmentation_model.eval()
 
 # Preview segmentation
-print("Generating segmentation preview...")
-with torch.no_grad():
-    for batch, (img, y, weight, path) in enumerate(train_dataloader):
+if SHOW_PREVIEW or SAVE_PREVIEW:
+    print("Generating segmentation preview...")
+    with torch.no_grad():
+        img, img_seg, y, weight, path = next(iter(train_dataloader))
         img = img.to(DEVICE)
-        y = y.to(DEVICE)
-        weight = weight.to(DEVICE)
+        img_seg = img_seg.to(DEVICE)
 
         # Segmentation prediction
-        segment = segmentation_model(img)
+        segment = segmentation_model(img_seg)
         segment = torch.sigmoid(segment)
 
         # Apply albumentations
         segment_aug = apply_albumentations_batch_simple(segment, segment_trans)
 
         # Resize
-        image_imgsize = TF.resize(img, (IMAGE_HEIGHT, IMAGE_WIDTH))
-        segment_imgsize = TF.resize(segment_aug, (IMAGE_HEIGHT, IMAGE_WIDTH))
-        break
+        # antialias=False matches the deployment resize (skimage, anti_aliasing=False)
+        image_imgsize = TF.resize(img, (IMAGE_HEIGHT, IMAGE_WIDTH), antialias=False)
+        segment_imgsize = TF.resize(segment_aug, (IMAGE_HEIGHT, IMAGE_WIDTH), antialias=False)
 
-if SHOW_PREVIEW or SAVE_PREVIEW:
     segmentation = segment_imgsize.cpu().detach().numpy()
     image = image_imgsize.cpu().detach().numpy()
 
@@ -775,12 +965,41 @@ if SHOW_PREVIEW or SAVE_PREVIEW:
 
 print("\nCreating landmark model...")
 
+def load_warmstart_weights(model, weights_path):
+    """
+    Warm-start a model from a state_dict, skipping tensors whose shapes do
+    not match the target model (adapted from predictor/landmark.py).
+
+    All landmark models share the same Hourglass backbone; only the output
+    head (output_block.1.*) differs when N_LANDMARKS differs between
+    families, so cross-family transfer loads everything except that head.
+    """
+    state_dict = torch.load(weights_path, map_location=DEVICE, weights_only=True)
+    model_dict = model.state_dict()
+
+    # Keep every tensor whose shape matches the target model
+    filtered_dict = {
+        k: v for k, v in state_dict.items()
+        if k in model_dict and v.shape == model_dict[k].shape
+    }
+    skipped = sorted(set(state_dict) - set(filtered_dict))
+
+    model_dict.update(filtered_dict)
+    model.load_state_dict(model_dict)
+    print(f"Warm-start: loaded {len(filtered_dict)}/{len(state_dict)} tensors from {weights_path}")
+    if skipped:
+        print(f"Warm-start: skipped (shape mismatch or unknown key): {skipped}")
+
+
 model = Hourglass(
     in_channels=1,
     num_blocks=HG_BLOCKS,
     intermediate_channels=64,
     output_channels=N_LANDMARKS
 ).to(DEVICE)
+
+if RETRAIN:
+    load_warmstart_weights(model, RETRAIN_WEIGHTS)
 
 print(f"Model created with {sum(p.numel() for p in model.parameters())} parameters")
 
@@ -794,8 +1013,8 @@ def lr_lambda(current_epoch):
         # Linear warm-up
         return WARMUP_FACTOR + (1 - WARMUP_FACTOR) * (current_epoch / WARMUP_EPOCHS)
     else:
-        # Cosine decay
-        progress = (current_epoch - WARMUP_EPOCHS) / (EPOCHS - WARMUP_EPOCHS)
+        # Cosine decay (max() guards against division by zero when EPOCHS == WARMUP_EPOCHS)
+        progress = (current_epoch - WARMUP_EPOCHS) / max(1, EPOCHS - WARMUP_EPOCHS)
         return 0.5 * (1 + math.cos(math.pi * progress))
 
 
@@ -813,26 +1032,29 @@ def train_loop(dataloader, model, epoch):
     total_IoU = 0
     total_batches = len(dataloader)
 
-    for batch, (img, y, weight, path) in enumerate(dataloader):
+    for batch, (img, img_seg, y, weight, path) in enumerate(dataloader):
         # Move to device
         img = img.to(DEVICE)
+        img_seg = img_seg.to(DEVICE)
         y = y.to(DEVICE)
         weight = weight.to(DEVICE)
 
-        # Segmentation prediction
-        segment = segmentation_model(img)
-        segment = torch.sigmoid(segment)
+        # Segmentation prediction (frozen model, no gradients needed)
+        with torch.no_grad():
+            segment = segmentation_model(img_seg)
+            segment = torch.sigmoid(segment)
 
         # Apply albumentations
         segment_aug = apply_albumentations_batch_simple(segment, segment_trans)
 
         # Resize
-        image_imgsize = TF.resize(img, (IMAGE_HEIGHT, IMAGE_WIDTH))
-        segment_imgsize = TF.resize(segment_aug, (IMAGE_HEIGHT, IMAGE_WIDTH))
+        # antialias=False matches the deployment resize (skimage, anti_aliasing=False)
+        image_imgsize = TF.resize(img, (IMAGE_HEIGHT, IMAGE_WIDTH), antialias=False)
+        segment_imgsize = TF.resize(segment_aug, (IMAGE_HEIGHT, IMAGE_WIDTH), antialias=False)
 
         # Landmark prediction
         pred = model(image_imgsize, segment_imgsize)
-        loss = custom_loss(pred, y, weight)
+        loss = custom_loss(pred, y, weight, alpha=ALPHA)
 
         # Backpropagation
         loss.backward()
@@ -864,26 +1086,28 @@ def test_loop(dataloader, model, epoch):
     total_batches = len(dataloader)
 
     with torch.no_grad():
-        for batch, (img, y, weight, path) in enumerate(dataloader):
+        for batch, (img, img_seg, y, weight, path) in enumerate(dataloader):
             # Move to device
             img = img.to(DEVICE)
+            img_seg = img_seg.to(DEVICE)
             y = y.to(DEVICE)
             weight = weight.to(DEVICE)
 
             # Segmentation prediction
-            segment = segmentation_model(img)
+            segment = segmentation_model(img_seg)
             segment = torch.sigmoid(segment)
 
             # Apply albumentations
             segment_aug = apply_albumentations_batch_simple(segment, segment_trans)
 
             # Resize
-            image_imgsize = TF.resize(img, (IMAGE_HEIGHT, IMAGE_WIDTH))
-            segment_imgsize = TF.resize(segment_aug, (IMAGE_HEIGHT, IMAGE_WIDTH))
+            # antialias=False matches the deployment resize (skimage, anti_aliasing=False)
+            image_imgsize = TF.resize(img, (IMAGE_HEIGHT, IMAGE_WIDTH), antialias=False)
+            segment_imgsize = TF.resize(segment_aug, (IMAGE_HEIGHT, IMAGE_WIDTH), antialias=False)
 
             # Landmark prediction
             pred = model(image_imgsize, segment_imgsize)
-            loss = custom_loss(pred, y, weight)
+            loss = custom_loss(pred, y, weight, alpha=ALPHA)
 
             # Calculate metrics
             pred_sigmoid = torch.sigmoid(pred)
