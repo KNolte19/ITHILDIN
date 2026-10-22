@@ -9,10 +9,10 @@ For new code, prefer using config_loader.get_config(family) directly.
 
 from config_loader import get_current_config, set_config, MOSQUITO_CONFIG
 
-# Default CONFIG for backward compatibility (mosquito)
-CONFIG = MOSQUITO_CONFIG.copy()
+# Default CONFIG for backward compatibility
+CONFIG = get_current_config().copy()
 
-def update_config(family="mosquito"):
+def update_config(family="culicidae"):
     """
     Update the global CONFIG dictionary to match the specified family.
     

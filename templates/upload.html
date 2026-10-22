@@ -17,7 +17,7 @@
                 <h1>ITHILDIN</h1>
                 <h2>Integrated Tool for Homologous Image Landmark Detection in Insects using Neural networks</h2>
                 <p class="tooltip-text"> This tool is designed for female Diptera species identification using geometric morphometric analysis on uploaded images of wings.
-                    We refer to this <a href="https://www.biorxiv.org/content/10.64898/2026.04.17.719146v1">preprint</a> for further information.
+                    We refer to this <a href="https://www.sciencedirect.com/science/article/pii/S1574954126004383?via%3Dihub">paper</a> for further information.
                     <strong>This is still a demonstrator. Currently the application is focused on female mosquito species identification. Glossinidae and Drosophilidae are also available
                     for landmark annotation but these were trained with relatively few samples and are therefore less reliable.</strong> 
                     If you want to change that or use the application for research or monitoring purposes please contact us, we are happy to support you!
@@ -75,14 +75,18 @@
                     <br><br>
                     <div style="margin-bottom: 15px; padding: 12px; background-color: #f0f4f8; border: 1px solid #cdd8e3; border-radius: 5px;">
                         <label style="display: flex; align-items: flex-start; gap: 10px; cursor: pointer; font-size: 0.95em; line-height: 1.5;">
-                            <input type="checkbox" name="allow_long_term_storage" id="consentCheckbox"
+                            <input type="checkbox" name="allow_long_term_storage" id="consentCheckbox" checked
                                    style="margin-top: 3px; flex-shrink: 0; width: 16px; height: 16px; cursor: pointer;">
                             <span>
                                 I consent to my images being stored long-term and used for research purposes.
                                 <br>
                                 <small style="color: #555;">
-                                    If left unchecked, your images will be automatically deleted after you leave the page or within 10 minutes, whichever comes first.
-                                    Your results (CSV/TPS files) are not affected by this choice. This is not relevant when you are hosting. 
+                                    {% if temp_cleanup %}
+                                    If you uncheck this box, your images will be automatically deleted after you leave the page or within 10 minutes, whichever comes first.
+                                    Your results (CSV/TPS files) are always kept and are not affected by this choice.
+                                    {% else %}
+                                    Automatic image deletion is disabled on this server, so images are kept regardless of this choice.
+                                    {% endif %}
                                 </small>
                             </span>
                         </label>

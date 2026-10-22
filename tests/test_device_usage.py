@@ -61,7 +61,7 @@ class TestSegmentationModelDevice(unittest.TestCase):
         with patch.object(seg_mod, "get_config", return_value=fake_config), \
              patch.object(smp, "UnetPlusPlus", return_value=tiny_base):
 
-            model = seg_mod.get_model(family="mosquito", pretrained=False)
+            model = seg_mod.get_model(family="culicidae", pretrained=False)
             # prediction.py calls .to(device) on the returned model
             model = model.to(torch.device(device_str))
 
@@ -91,12 +91,12 @@ class TestLandmarkModelDevice(unittest.TestCase):
     def _run_for_device(self, device_str: str):
         _clear_predictor_cache()
 
-        from predictor.landmark import Hourglass
+        from predictor.landmark import StackedHourglass
         import predictor.landmark as lm_mod
 
-        # Build state dict with exact same arch used by get_model (4 blocks, 64 ch, N=3)
-        real_model = Hourglass(in_channels=1, num_blocks=4,
-                               intermediate_channels=64, output_channels=3)
+        # Build state dict with the arch get_model infers from it (2 stacks, depth 4, 64 ch, N=3)
+        real_model = StackedHourglass(in_channels=1, num_stacks=2, depth=4,
+                                      channels=64, output_channels=3)
         fake_state = _make_tiny_state_dict(real_model)
 
         fake_config = {
@@ -110,7 +110,7 @@ class TestLandmarkModelDevice(unittest.TestCase):
         with patch.object(lm_mod, "get_config", return_value=fake_config), \
              patch("torch.load", return_value=fake_state):
 
-            model = lm_mod.get_model(family="mosquito")
+            model = lm_mod.get_model(family="culicidae")
             # prediction.py calls .to(device) on the returned model
             model = model.to(torch.device(device_str))
 
@@ -154,7 +154,7 @@ class TestClassificationModelDevice(unittest.TestCase):
         with patch.object(cls_mod, "get_config", return_value=fake_config), \
              patch("torch.load", return_value=tiny_model):
 
-            model = cls_mod.get_model(family="mosquito")
+            model = cls_mod.get_model(family="culicidae")
 
         # get_model maps the loaded object to the config device via map_location;
         # prediction.py then calls .to(device) again.  Both paths are equivalent
@@ -215,7 +215,7 @@ class TestPredictionGetModelsDevice(unittest.TestCase):
              patch.object(cls_mod, "get_model", return_value=cls_model):
 
             pred_mod._model_cache.clear()
-            seg, lm, cls, returned_device = pred_mod.get_models(family="mosquito")
+            seg, lm, cls, returned_device = pred_mod.get_models(family="culicidae")
 
         expected = torch.device(device_str)
         for model, model_name in [(seg, "segmentation"), (lm, "landmark"), (cls, "classification")]:

@@ -20,7 +20,7 @@ from predictor import classification, landmark, segmentation
 _model_cache = {}
 
 
-def get_models(family="mosquito"):
+def get_models(family="culicidae"):
     """
     Get or load models for the specified insect family.
     
@@ -47,7 +47,7 @@ def get_models(family="mosquito"):
 
 
 def run_segmentation(
-    image: np.ndarray, family="mosquito"
+    image: np.ndarray, family="culicidae"
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Run segmentation inference to detect wing boundaries.
@@ -74,7 +74,7 @@ def run_segmentation(
 
 
 def run_landmark_detection(
-    image: np.ndarray, segmentation_mask: np.ndarray, family="mosquito"
+    image: np.ndarray, segmentation_mask: np.ndarray, family="culicidae"
 ) -> np.ndarray:
     """
     Predict anatomical landmark positions on wing image.
@@ -100,14 +100,15 @@ def run_landmark_detection(
         landmark_model.eval()
         prediction = landmark_model(tensor_image, tensor_segment)
 
-    return torch.sigmoid(prediction).squeeze().cpu().numpy()
+    # One linear heatmap (trained towards [0, 1]) per stack; the last stack is the final prediction
+    return prediction[-1].squeeze(0).cpu().numpy()
 
 
-def run_classification(image: np.ndarray, family="mosquito", calibration=False) -> np.ndarray:
+def run_classification(image: np.ndarray, family="culicidae", calibration=False) -> np.ndarray:
     """
     Classify wing image to predict species/taxa.
     
-    Note: CNN classification is only available for mosquito family.
+    Note: CNN classification is only available for culicidae family.
 
     Args:
         image (np.ndarray): Input image in HWC format

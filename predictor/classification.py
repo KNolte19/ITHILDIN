@@ -10,7 +10,7 @@ import torch
 from config_loader import get_config
 
 
-def get_model(family="mosquito"):
+def get_model(family="culicidae"):
     """
     Load pretrained classification model for species identification.
 

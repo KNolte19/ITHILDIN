@@ -49,7 +49,6 @@ def skeletonize(segmentation: np.ndarray) -> np.ndarray:
 
     return pruned_skeleton
 
-
 def extract_junction_coordinates(skeleton: np.ndarray) -> np.ndarray:
     """
     Extracts normalized junction coordinates from a skeleton.

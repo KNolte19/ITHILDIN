@@ -21,12 +21,18 @@
     <div class="info-section" style="background-color: #f0f0f0; padding: 15px; margin-bottom: 20px; border-radius: 5px;">
       <p><strong>Insect Family:</strong> {{ family|capitalize }}</p>
       <p><strong>Number of Images:</strong> {{ num_images }}</p>
+      {% if skipped_files %}
+      <p style="color: #721c24; background-color: #f8d7da; padding: 10px; border-radius: 3px; margin-top: 10px;">
+        <strong>Skipped:</strong> {{ skipped_files|length }} image{{ 's' if skipped_files|length > 1 }} could not be processed due to a processing error (e.g. corrupt or unreadable file):
+        {{ skipped_files|join(', ') }}
+      </p>
+      {% endif %}
       {% if not has_classifier %}
       <p style="color: #856404; background-color: #fff3cd; padding: 10px; border-radius: 3px; margin-top: 10px;">
         <strong>Note:</strong> Species identification is only available for mosquito wings. Only landmark predictions are shown for {{ family }} analysis.
       </p>
       {% endif %}
-      {% if not allow_storage %}
+      {% if not allow_storage and temp_cleanup %}
       <p style="color: #155724; background-color: #d4edda; padding: 10px; border-radius: 3px; margin-top: 10px;">
         <strong>Privacy:</strong> You did not consent to long-term image storage. Your uploaded images will be automatically deleted when you leave this page or within 10 minutes.
         Your results (CSV/TPS files) will remain available via your session ID.
@@ -77,7 +83,7 @@
     </table>
   </div>
 
-  {% if not allow_storage %}
+  {% if not allow_storage and temp_cleanup %}
   <script>
     // When the user leaves this page, ask the server to delete their uploaded images.
     var _cleanupSent = false;

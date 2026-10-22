@@ -27,17 +27,17 @@ _ROOT_PATH = os.environ.get("ITHILDIN_ROOT", _DEFAULT_ROOT)
 
 # ========== Mosquito Configuration ==========
 MOSQUITO_CONFIG = { 
-    "family": "mosquito", # Family name
+    "family": "culicidae", # Family name
     "has_classification": True, # Whether the family has a trained classification model (True for mosquito, False for drosophila and tsetse)
     "root_path": _ROOT_PATH, # Root path for the project, can be set via ITHILDIN_ROOT environment variable
     "device": _detect_device(), # Device to run inference on (e.g., "cpu" or "cuda")
     "segmentation_image_size": (640, 320), # Input size for segmentation model
     "landmark_image_size": (480, 240), # Input size for landmark model
     "classifier_image_size": (480, 240), # Input size for classification model
-    "contrast": "Soft",
+    "contrast": None, 
     "model_paths": {
-        "segmentation": "training/models_mosquito/mosquito_segmentation_weights_fold-1.pth", # Path to segmentation model weights
-        "landmark": "training/models_mosquito/mosquito_landmark_weights_fold-1.pth", # Path to landmark model weights
+        "segmentation": "training/models_mosquito/segmentation_weights_fold-0_mosquito.pth", # Path to segmentation model weights
+        "landmark": "training/models_mosquito/landmark_weights_fold-0_data_mosquito.pth", # Path to landmark model weights
         "classification": "training/models_mosquito/mosquito_classifier_1_evaluation.pth" # Path to classification model weights
     },
     "N_landmarks": 17, # Number of fixed landmarks
@@ -80,29 +80,30 @@ MOSQUITO_CONFIG = {
     ],
     "semilandmarks_per_connection": [(4), (4), (1), (1), (4), (1), (4), (1), (4), (1), (4), (1), (4), (1), (4), (4), (1), (4), (4),], # Number of semilandmarks per connection
     "classifier_species_list": [
-        'Aedes_aegypti', 'Aedes_albopictus', 'Aedes_annulipes-group',
-        'Aedes_caspius', 'Aedes_cinereus-geminus-pair',
-        'Aedes_communis-punctor-pair', 'Aedes_detritus-coluzzi-pair',
-        'Aedes_japonicus', 'Aedes_koreicus', 'Aedes_rusticus',
-        'Aedes_scapularis', 'Aedes_sticticus', 'Aedes_vexans',
-        'Anopheles_aquasalis', 'Anopheles_claviger-petragnani-pair',
-        'Anopheles_coluzzii', 'Anopheles_coustani-group',
-        'Anopheles_darlingi', 'Anopheles_maculipennis s.l.',
-        'Anopheles_moucheti', 'Anopheles_paludis', 'Anopheles_stephensi',
-        'Coquillettidia_richiardii', 'Culex_modestus',
-        'Culex_pipiens s.l.-torrentium-pair', 'Culex_vishnui-group',
-        'Culiseta_annulata-subochrea-pair',
-        'Culiseta_morsitans-fumipennis-pair', 'Haemagogus_janthinomys',
-        'Haemagogus_leucocelaenus', 'Limatus_durhamii',
-        'Sabethes_albiprivus', 'Wyeomyia_arthrostigma', 'other'
+        'Aedes aegypti', 'Aedes albopictus', 'Aedes annulipes-group',
+        'Aedes caspius', 'Aedes cinereus-geminus-pair',
+        'Aedes communis-punctor-pair', 'Aedes detritus-coluzzi-pair',
+        'Aedes japonicus', 'Aedes koreicus', 'Aedes rusticus',
+        'Aedes scapularis', 'Aedes sticticus', 'Aedes vexans',
+        'Anopheles aquasalis', 'Anopheles claviger-petragnani-pair',
+        'Anopheles coluzzii', 'Anopheles coustani-group',
+        'Anopheles darlingi', 'Anopheles maculipennis s.l.',
+        'Anopheles moucheti', 'Anopheles paludis', 'Anopheles stephensi',
+        'Coquillettidia richiardii', 'Culex modestus',
+        'Culex pipiens s.l.-torrentium-pair', 'Culex vishnui-group',
+        'Culiseta annulata-subochrea-pair',
+        'Culiseta morsitans-fumipennis-pair', 'Haemagogus janthinomys',
+        'Haemagogus leucocelaenus', 'Limatus durhamii',
+        'Sabethes albiprivus', 'Wyeomyia arthrostigma', 'other'
     ],
+
     "landmark_reference_path": "analysis/LDA_reference_dataframe_landmarks_mosquito.csv", # Path to reference dataframe for landmarks (used in LDA analysis)
     "semilandmark_reference_path": "analysis/LDA_reference_dataframe_semilandmarks_mosquito.csv", # Path to reference dataframe for semilandmarks (used in LDA analysis)
 }
 
 # ========== Drosophila Configuration ==========
 DROSOPHILA_CONFIG = { 
-    "family": "drosophila",
+    "family": "drosophilidae",
     "has_classification": False,
     "root_path": _ROOT_PATH,
     "device": _detect_device(),
@@ -111,8 +112,8 @@ DROSOPHILA_CONFIG = {
     "classifier_image_size": (480, 240),
     "contrast": "Soft",
     "model_paths": {
-        "segmentation": "training/models_drosophila/drosophila_segmentation_weights_fold-0.pth",
-        "landmark": "training/models_drosophila/drosophila_landmark_weights_fold-0.pth",
+        "segmentation": "training/models_drosophila/segmentation_weights_fold-0_droso.pth",
+        "landmark": "training/models_drosophila/landmark_weights_fold-0_data_droso.pth",
         "classification": "training/models_mosquito/mosquito_classifier_1_evaluation.pth" # Placeholder, not used 
     },
     "N_landmarks": 14,
@@ -144,7 +145,7 @@ DROSOPHILA_CONFIG = {
 
 # ========== Tsetse Configuration ==========
 TSETSE_CONFIG = {
-    "family": "tsetse",
+    "family": "glossinidae",
     "has_classification": False,
     "root_path": _ROOT_PATH,
     "device": _detect_device(),
@@ -153,8 +154,8 @@ TSETSE_CONFIG = {
     "classifier_image_size": (480, 240),
     "contrast": "Soft",
     "model_paths": {
-        "segmentation": "training/models_tsetse/tsetse_segmentation_weights_fold-0.pth",
-        "landmark": "training/models_tsetse/tsetse_landmark_weights_fold-0.pth",
+        "segmentation": "training/models_tsetse/segmentation_weights_fold-0_tsetse.pth",
+        "landmark": "training/models_tsetse/landmark_weights_fold-0_data_tsetse.pth",
         "classification": "training/models_mosquito/mosquito_classifier_1_evaluation.pth", # Placeholder, not used 
     },
     "N_landmarks": 11,
@@ -190,11 +191,10 @@ PSYCHODIDAE_CONFIG = {
     "segmentation_image_size": (640, 320),
     "landmark_image_size": (480, 240),
     "classifier_image_size": (480, 240),
-    # Contrast for the segmentation model input only (see MOSQUITO_CONFIG)
     "contrast": None,
     "model_paths": {
-        "segmentation": "training/data_psycho/segmentation_weights_fold-0.pth",
-        "landmark": "training/data_psycho/landmark_weights_fold-0_data_psycho.pth", 
+        "segmentation": "training/models_psycho/segmentation_weights_fold-0_psycho.pth",
+        "landmark": "training/models_psycho/landmark_weights_fold-0_data_psycho.pth", 
         "classification": "training/models_mosquito/mosquito_classifier_1_evaluation.pth" # Placeholder, not used 
     },
     "N_landmarks": 12, 
@@ -227,8 +227,10 @@ PSYCHODIDAE_CONFIG = {
         3, 8,
         3,
     ],
-    "classifier_species_list": 
-        ['Phlebotomus mascittii', 'Phlebotomus papatasi', 'Sergentomyia africana', 'Sergentomyia distincta', 'Sergentomyia ingrami', 'Sergentomyia schwetzi'], 
+    "classifier_species_list": ['Phlebotomus tobbi', 'Phlebotomus papatasi-duboscqi-pair',
+       'Sergentomyia distincta-schwetzi-pair', 'Sergentomyia africana',
+       'Sergentomyia ingrami', 'Phlebotomus sergenti',
+       'Phlebotomus arabicus', 'Phlebotomus argentipes'], 
 
     "landmark_reference_path": "analysis/LDA_reference_dataframe_landmarks_sandfly.csv", 
     "semilandmark_reference_path": "analysis/LDA_reference_dataframe_semilandmarks_sandfly.csv", 
@@ -236,22 +238,22 @@ PSYCHODIDAE_CONFIG = {
 
 # Available insect families
 AVAILABLE_FAMILIES = {
-    "mosquito": MOSQUITO_CONFIG,
-    "drosophila": DROSOPHILA_CONFIG,
-    "tsetse": TSETSE_CONFIG,
-    #"psychodidae": PSYCHODIDAE_CONFIG,
+    "culicidae": MOSQUITO_CONFIG,
+    "drosophilidae": DROSOPHILA_CONFIG,
+    "glossinidae": TSETSE_CONFIG,
+    "psychodidae": PSYCHODIDAE_CONFIG, # 
 }
 
 # Default configuration
 _current_config = MOSQUITO_CONFIG
 
 
-def get_config(family="mosquito"):
+def get_config(family="culicidae"):
     """
     Get configuration for specified insect family.
     
     Args:
-        family (str): Insect family name ('mosquito', 'drosophila', or 'tsetse')
+        family (str): Insect family name ('culicidae', 'drosophilidae', 'glossinidae', or 'psychodidae')
     
     Returns:
         dict: Configuration dictionary for the specified family
@@ -266,12 +268,12 @@ def get_config(family="mosquito"):
     return AVAILABLE_FAMILIES[family]
 
 
-def set_config(family="mosquito"):
+def set_config(family="culicidae"):
     """
     Set the current global configuration to specified insect family.
     
     Args:
-        family (str): Insect family name ('mosquito', 'drosophila', or 'tsetse')
+        family (str): Insect family name ('culicidae', 'drosophilidae', 'glossinidae', or 'psychodidae')
     
     Returns:
         dict: The new current configuration

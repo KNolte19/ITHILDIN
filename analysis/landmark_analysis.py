@@ -43,7 +43,7 @@ def _coord_sort_key(col):
         return (int(idx), 0 if prefix == "X" else 1)
     return (float('inf'), 0)
 
-def ensure_reference_model(semilandmark=False, family="mosquito"):
+def ensure_reference_model(semilandmark=False, family="culicidae"):
     """
     Returns the pre-fitted reference model for a family, building it if missing.
 
@@ -183,7 +183,7 @@ def orientation(coords):
 
     return orientation
 
-def procrustes(dataframe, semilandmark=False, N_semi=CONFIG["N_semilandmarks"], slm_p_connection=CONFIG["semilandmarks_per_connection"], family="mosquitoes"):
+def procrustes(dataframe, semilandmark=False, N_semi=CONFIG["N_semilandmarks"], slm_p_connection=CONFIG["semilandmarks_per_connection"], family="culicidae"):
     
     prediction_df = dataframe
     prediction_df_arr = prediction_df[[col for col in prediction_df.columns if "X_" in col or "Y_" in col]]
@@ -222,7 +222,7 @@ def procrustes(dataframe, semilandmark=False, N_semi=CONFIG["N_semilandmarks"], 
 
     return prediction_df, prediction_proc_df
 
-def procrustes_with_reference(dataframe, semilandmark=False, family="mosquito"):
+def procrustes_with_reference(dataframe, semilandmark=False, family="culicidae"):
     """
     Aligns new specimens to the stored reference consensus shape via ordinary
     Procrustes superimposition (OPA), building the reference model first if needed.
@@ -249,7 +249,7 @@ def procrustes_with_reference(dataframe, semilandmark=False, family="mosquito"):
 
     return prediction_df, prediction_proc_df
 
-def LDA(prediction_df, prediction_proc_df, semilandmark=False, family="mosquito"):
+def LDA(prediction_df, prediction_proc_df, semilandmark=False, family="culicidae"):
 
     # Copy to avoid SettingWithCopyWarning
     prediction_df = prediction_df.copy()
@@ -279,17 +279,17 @@ def LDA(prediction_df, prediction_proc_df, semilandmark=False, family="mosquito"
 
     return prediction_df, prediction_proc_df, predictions_lda_map
 
-def ANOVA(dataframe, targets=None, semilandmark=False):
+def ANOVA(dataframe, targets=None, semilandmark=False, family="culicidae"):
     if type(targets) == str:
         targets = [targets]
 
     if targets != None:
-        prediction_df, prediction_proc_df = procrustes(dataframe, semilandmark=semilandmark)
+        prediction_df, prediction_proc_df = procrustes(dataframe, semilandmark=semilandmark, family=family)
 
         for target in targets:
             prediction_proc_df[target.lower()] = list(prediction_df[target])
         
-        results = geomorph.anova_analysis(prediction_proc_df)
+        results = geomorph.anova_analysis(prediction_proc_df, family=family)
     else:
         raise Exception("No target variables given, please state at least one independent variable")
 

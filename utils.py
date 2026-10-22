@@ -19,7 +19,7 @@ def json_to_dataframe(
     target_path,
     semilandmark=False,
     coordinate_type="scaled",
-    family="mosquito",
+    family="culicidae",
     N=None,
     N_semilandmarks=None,
     with_lm_predictions=False,
@@ -343,7 +343,7 @@ def save_image_with_landmarks(image, save_path, landmarks, semilandmarks):
     overlay.save(save_path)
 
 
-def generate_sliders(family="mosquito"):
+def generate_sliders(family="culicidae"):
     """
     Generate semilandmark slider configurations for geometric morphometrics.
 

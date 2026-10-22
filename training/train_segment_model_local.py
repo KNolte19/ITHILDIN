@@ -1,64 +1,71 @@
 """
 ITHILDIN Segmentation Model Training Script (Local Version)
 
-This script trains a wing segmentation model using UNet++ architecture with EfficientNet-b0 encoder.
+This script trains a wing vein segmentation model using a UNet++ architecture with an
+ImageNet-pretrained EfficientNet-b0 encoder adapted to grayscale input.
 It's designed to run locally with direct access to the training data in the repository.
+Hyperparameters, per-epoch metrics, previews and the trained weights are tracked with
+Weights & Biases (see WANDB_MODE).
 
-For Colab version with Google Drive integration, use train_segment_model_colab.ipynb instead.
+The trained model is a frozen input to the landmark pipeline: its vein probability
+map is the segmentation channel of the landmark model (train_landmark_model_local.py).
 
 Author: Kristopher Nolte
 """
 
 import os
-import torch
-import math
 import json
+import math
+import torch
 import numpy as np
 import matplotlib.pyplot as plt
 import skimage as ski
-import torchvision.transforms as transforms
-import torch.nn.functional as F
-import torchvision.transforms.functional as TF
-import segmentation_models_pytorch as smp
-from torchvision.transforms import v2
-from torch.utils.data import Dataset, DataLoader, SubsetRandomSampler
-from skimage.morphology import skeletonize, dilation, diamond
 from sklearn.model_selection import KFold
-import torch.nn as nn
+import torchvision.transforms.functional as TF
+from torchvision.transforms import v2
+from torch.utils.data import Dataset, DataLoader
+from skimage.morphology import skeletonize, dilation, diamond
+from skimage.measure import label
+import torch.nn.functional as F
+import segmentation_models_pytorch as smp
+import hashlib
+import wandb
 
 # ============================================================================
 # ENVIRONMENT & DATA LOCATION
 # THIS IS THE ONLY SECTION THAT DIFFERS BETWEEN THE LOCAL AND COLAB VERSION
 # ============================================================================
 
-EXPERIMENT = "data_psycho"  # Your experiment name (should match data directory)
+EXPERIMENT = "example"  # Experiment name (should match data directory)
 DATA_PATH = "./training/{}/".format(EXPERIMENT)  # Path to training data directory (relative to repo root)
 OUTPUT_DIR = "./training/{}/".format(EXPERIMENT)  # Directory to save trained models
 NUM_WORKERS = 0  # DataLoader workers (0 is safest on macOS/MPS).
-                 # The tubed skeleton is computed per sample on the CPU inside the
-                 # dataset. With 0 workers that cost sits in the training loop; a
-                 # value of 2-4 hides it behind the GPU step where the platform allows it.
 
 # ============================================================================
 # CONFIGURATION PARAMETERS - Modify these for your experiment
 # ============================================================================
 
 # Training Hyperparameters
-LEARNING_RATE = 1e-4  # Initial learning rate
+LEARNING_RATE = 1e-5  # Initial learning rate
 EPOCHS = 32  # Number of training epochs
 BATCH_SIZE = 8  # Batch size for training
-IMAGE_SIZE = 640  # Input image size (square)
+IMAGE_HEIGHT, IMAGE_WIDTH = 320, 640  # Segmentation input size
+                                     
 
 # Image Processing Settings
-# Contrast enhancement applied to the model input. Must match the setting used
-# at deployment (transform_image(contrast=...) in main.py, currently "Soft").
-# "Soft"/"Strong" produce a grayscale CLAHE image; None applies no CLAHE or
-# median filtering and keeps the 3-channel colour image.
-CONTRAST = None  # Options: "Soft" (CLAHE clip 0.1), "Strong" (CLAHE clip 0.6), None (CLAHE without median)
+CONTRAST = None # Deprecated, kept for compatibility with older scripts, all models use None
 
-# Loss Function Parameters
-# Skeleton Recall Loss (Kirchhoff et al. 2024, Eq. 2) 
-SKELETON_WEIGHT = .5  # Weight of the skeleton recall term added to the normal loss
+# Augmentation (identical to the landmark script)
+HFLIP = True  # Mirror wings at random (the data contains left and right wings)
+
+# Loss Function Parameters: BCE_WEIGHT * BCE + DICE_WEIGHT * Dice + SKELETON_WEIGHT * SkelRecall
+# BCE + Dice with equal weights is the nnU-Net default; Skeleton Recall (Kirchhoff et al.
+# 2024, Eq. 2) is added on top. Recall alone favours over-segmentation (thick veins); lower
+# SKELETON_WEIGHT if predicted veins become too wide, raise it if thin veins break up.
+BCE_WEIGHT = 1.0
+DICE_WEIGHT = 1.0
+SKELETON_WEIGHT = 1.0
+SKELETON_TUBE_RADIUS = 2  # Diamond radius of the tubed skeleton (Kirchhoff et al. 2024, Alg. 1)
 
 # Learning Rate Scheduler Parameters
 WARMUP_EPOCHS = 12  # Number of warmup epochs
@@ -70,15 +77,22 @@ FOLD = 0  # Which fold to train on (0 to K_FOLDS-1)
 
 # Transfer Learning Settings
 RETRAIN = True  # True: warm-start the full model from RETRAIN_WEIGHTS.
-                 # False: train from scratch (ImageNet-pretrained encoder only).
-RETRAIN_WEIGHTS = "training/models_mosquito/mosquito_segmentation_weights_fold-1.pth"  
-
-# Hardware Settings
-DEVICE = None  # Will auto-detect if None (cuda/mps/cpu)
+                # False: train from the ImageNet-pretrained encoder only.
+RETRAIN_WEIGHTS = "training/data_combined/segmentation_weights_fold-0.pth"
 
 # Visualization Settings
 SHOW_PREVIEW = True  # Set to True to display training data preview
-SAVE_PREVIEW = True  # Set to True to save preview images
+SAVE_PREVIEW = False  # Set to True to save preview images
+
+# Experiment Tracking (Weights & Biases)
+# "online": log to wandb.ai (run `wandb login` once); "offline": log to ./wandb and upload
+# later with `wandb sync`; "disabled": no tracking.
+WANDB_MODE = "disabled"
+WANDB_PROJECT = "ITHILDIN"
+WANDB_ENTITY = None     # W&B team or user name (None: your default entity)
+WANDB_LOG_MODEL = True  # Upload the trained weights as a versioned W&B model artifact
+
+DEVICE = None  # Device to use for training (auto-detect if None)
 
 # ============================================================================
 # SETUP
@@ -88,7 +102,6 @@ SAVE_PREVIEW = True  # Set to True to save preview images
 torch.manual_seed(42)
 np.random.seed(42)
 
-
 # Auto-detect device if not specified
 if DEVICE is None:
     DEVICE = (
@@ -96,6 +109,7 @@ if DEVICE is None:
         else "mps" if torch.backends.mps.is_available()
         else "cpu"
     )
+
 print(f"Using {DEVICE} device")
 
 # Create output directory if it doesn't exist
@@ -106,175 +120,37 @@ print(f"ITHILDIN SEGMENTATION MODEL TRAINING")
 print(f"{'='*60}")
 print(f"Experiment: {EXPERIMENT}")
 print(f"Data Path: {DATA_PATH}")
+print(f"Image Size: {IMAGE_HEIGHT}x{IMAGE_WIDTH}")
+print(f"Contrast: {CONTRAST}")
 print(f"Epochs: {EPOCHS}, Batch Size: {BATCH_SIZE}")
 print(f"Learning Rate: {LEARNING_RATE}")
-print(f"Image Size: {int(IMAGE_SIZE*.5)}x{IMAGE_SIZE}")
-print(f"Contrast: {CONTRAST}")
 print(f"Fold: {FOLD} (of {K_FOLDS} folds, 0-indexed)")
-print(f"Skeleton recall weight: {SKELETON_WEIGHT}")
+print(f"Loss: {BCE_WEIGHT} * BCE + {DICE_WEIGHT} * Dice + {SKELETON_WEIGHT} * SkelRecall")
 print(f"Retrain from existing weights: {RETRAIN}")
 print(f"Output Directory: {OUTPUT_DIR}")
 print(f"{'='*60}\n")
 
 # ============================================================================
-# DATASET CLASS
+# EXPERIMENT TRACKING
 # ============================================================================
 
-class CustomDataset(Dataset):
-    """
-    Custom Dataset for segmentation training.
-    
-    Args:
-        file_path_input: Path to .npy file containing input images
-        file_path_output: Path to .npy file containing segmentation masks
-        input_transforms: Transforms to apply to input images
-        output_transforms: Transforms to apply to output masks
-        augment_transforms: Geometric augmentation transforms
-        augment_bool: Whether to apply augmentations
+# Every upper-case setting above is a hyperparameter of this run and is logged as its config
+config = {k: v for k, v in globals().items()
+          if k.isupper() and not k.startswith("WANDB") and isinstance(v, (bool, int, float, str, type(None)))}
 
-    Returns per item: (input image, segmentation mask, tubed skeleton of the mask).
-    The tubed skeleton is derived from the ground truth AFTER augmentation, as
-    prescribed by Skeleton Recall Loss (Alg. 1), and is a constant target for the
-    loss - it is never computed from the prediction.
-    """
-    def __init__(self, file_path_input, file_path_output, input_transforms,
-                 output_transforms, augment_transforms, augment_bool=False, contrast=None):
-        self.input = np.load(file_path_input).astype(np.float32)
-        self.output = np.load(file_path_output).astype(np.float32)
-        self.input_transforms = input_transforms
-        self.output_transforms = output_transforms
-        self.augment_transforms = augment_transforms
-        self.augment_bool = augment_bool
-        self.contrast = contrast
+run = wandb.init(
+    project=WANDB_PROJECT, entity=WANDB_ENTITY, mode=WANDB_MODE, config=config,
+    job_type="segmentation", group=f"{EXPERIMENT}_segmentation", name=f"{EXPERIMENT}_segmentation_fold{FOLD}",
+)
 
-    def __len__(self):
-        return len(self.input)
-
-    def geo_transform(self, input_img, output_img):
-        """Apply geometric augmentations consistently to image and mask."""
-        # Random rotation
-        angle = transforms.RandomRotation.get_params((-5, 5))
-        input_img = TF.rotate(input_img, angle)
-        output_img = TF.rotate(output_img, angle)
-
-        # Random horizontal flipping
-        if torch.rand(1) > 0.5:
-            input_img = TF.hflip(input_img)
-            output_img = TF.hflip(output_img)
-
-        # Random shear
-        params = transforms.RandomAffine.get_params(
-            degrees=(0, 0), translate=(0, 0),
-            scale_ranges=(1, 1), shears=(-15, 15),
-            img_size=(int(IMAGE_SIZE * 0.5), IMAGE_SIZE)
-        )
-        shear_x, shear_y = params[-1]
-        input_img = TF.affine(input_img, angle=params[0], translate=params[1],
-                             scale=params[2], shear=(shear_x, shear_y))
-        output_img = TF.affine(output_img, angle=params[0], translate=params[1],
-                              scale=params[2], shear=(shear_x, shear_y))
-
-        return input_img, output_img
-
-
-    def contrast_transform(self, image, contrast):
-        """
-        Apply the given contrast enhancement.
-
-        Mirrors CLAHE() / transform_image() in transform/image_processing.py:
-        - "Soft": grayscale + CLAHE (clip_limit=0.1, nbins=128) + median filter
-        - "Strong": grayscale + CLAHE (clip_limit=0.6, nbins=48) + median filter
-        - None: no processing, the image stays a 3-channel colour image
-
-        Returns a (H, W) grayscale tensor, or the (3, H, W) input for None.
-        """
-        
-        # Reduce dimension
-        image = torch.mean(image, dim=0).numpy()
-
-        # Apply CLAHE
-        if contrast == "Soft" or contrast==None:
-            clahe_image = ski.exposure.equalize_adapthist(image, clip_limit=0.1, nbins=128)
-        elif contrast == "Strong":
-            clahe_image = ski.exposure.equalize_adapthist(image, clip_limit=0.6, nbins=48)
-        else:
-            raise ValueError("Invalid contrast option. Must be None, 'Soft', or 'Strong'.")
-
-        if contrast is None:
-            return torch.tensor(clahe_image, dtype=torch.float32)
-
-        # Use median filter to reduce noise
-        clahe_image = ski.filters.median(clahe_image, ski.morphology.disk(2))
-
-        return torch.tensor(clahe_image, dtype=torch.float32)
-
-    @staticmethod
-    def tubed_skeleton(mask, threshold=0.5):
-        """
-        Tubed Skeletonization of a ground truth mask (Kirchhoff et al. 2024, Alg. 1).
-
-        1. binarize the mask
-        2. skeletonize it
-        3. dilate the skeleton with a diamond kernel of radius 2 to make it tubular
-        4. multiply back with the mask so the tube never leaves the structure
-
-        CPU-only and non-differentiable by design: it is applied to the label, not
-        to the network output.
-
-        Args:
-            mask: (1, H, W) float tensor holding the ground truth segmentation.
-
-        Returns:
-            (1, H, W) float32 tensor with 1.0 on the tubed skeleton.
-        """
-        binary = mask.detach().cpu().numpy()[0] > threshold
-
-        if not binary.any():
-            return torch.zeros_like(mask, dtype=torch.float32)
-
-        skeleton = skeletonize(binary)
-        tubed = dilation(skeleton, diamond(2)) & binary
-
-        return torch.from_numpy(tubed.astype(np.float32)).unsqueeze(0)
-
-    def __getitem__(self, idx):
-        input_img = self.input[idx]
-        output_seg = self.output[idx]
-
-        # Convert to tensors
-        input_img = self.input_transforms(input_img)
-        output_seg = self.output_transforms(output_seg)
-
-        # Apply geometric augmentations if enabled
-        if self.augment_bool:
-            input_img, output_seg = self.geo_transform(input_img, output_seg)
-
-        # Foreground mask from the first channel, as in the deployment pipeline
-        # (taken before photometric augmentation, which can lift the background above 0)
-        mask = input_img[0] != 0
-
-        # Apply photometric augmentations if enabled
-        if self.augment_bool:
-            input_img = self.augment_transforms(input_img)
-
-        # Contrast enhancement, then zero the background
-        # (matches transform_image: clahe_image * mask_realigned)
-        input_img = torch.clamp(input_img, 0, 1)
-        input_img = self.contrast_transform(input_img, contrast=self.contrast)
-        if input_img.dim() == 2:
-            input_img[~mask] = 0.0
-            input_img = input_img.unsqueeze(0)  # (1, H, W) grayscale
-        else:
-            input_img[:, ~mask] = 0.0  # (3, H, W) colour image when CONTRAST is None
-
-        # Keep mask strictly binary after interpolation/augmentation
-        output_seg = torch.clamp(output_seg, 0, 1)
-
-        # Tubed skeleton of the ground truth, computed after augmentation so it
-        # matches the geometry of this sample
-        skeleton = self.tubed_skeleton(output_seg)
-
-        return input_img, output_seg, skeleton
+# Per-epoch metrics are plotted against the epoch; the run summary keeps the best test values
+wandb.define_metric("epoch")
+wandb.define_metric("train/*", step_metric="epoch")
+wandb.define_metric("test/*", step_metric="epoch")
+wandb.define_metric("test/dice", step_metric="epoch", summary="max")
+wandb.define_metric("test/cldice", step_metric="epoch", summary="max")
+wandb.define_metric("test/skel_recall", step_metric="epoch", summary="max")
+wandb.define_metric("test/component_error", step_metric="epoch", summary="min")
 
 # ============================================================================
 # LOAD DATA
@@ -283,55 +159,168 @@ class CustomDataset(Dataset):
 print("Loading training data...")
 
 # Construct data paths
-input_path = os.path.join(DATA_PATH, f"forsegment_{EXPERIMENT}_images.npy")
-output_path = os.path.join(DATA_PATH, f"forsegment_{EXPERIMENT}_segments.npy")
-path_path = os.path.join(DATA_PATH, f"forsegment_{EXPERIMENT}_paths.npy")
+data_prefix = os.path.join(DATA_PATH, f"forsegment_{EXPERIMENT}")
+file_list = np.load(f"{data_prefix}_images.npy")
+segment_list = np.load(f"{data_prefix}_segments.npy")
+path_list = np.load(f"{data_prefix}_paths.npy")
 
-# Check if files exist
-if not os.path.exists(input_path):
-    raise FileNotFoundError(f"Input data not found: {input_path}")
-if not os.path.exists(output_path):
-    raise FileNotFoundError(f"Output data not found: {output_path}")
+# Scale images to [0, 1] whether they are stored as 0-255 or 0-1, and binarize the masks
+# whether they are stored as 0/1 or 0/255. Arrays are loaded once and kept compact.
+IMAGE_SCALE = 255.0 if file_list.max() > 1 else 1.0
+segment_list = segment_list > segment_list.max() / 2
 
-# Create KFold splitter
+print(f"Loaded {len(file_list)} images")
+print(f"Image shape: {file_list.shape} (scaled by 1/{IMAGE_SCALE:.0f})")
+print(f"Segment shape: {segment_list.shape}")
+
+# ============================================================================
+# SPLIT DATA INTO FOLDS
+# ============================================================================
+
+print(f"\nSplitting data into {K_FOLDS} folds...")
+
 kf = KFold(n_splits=K_FOLDS, shuffle=True, random_state=42)
+train_idx, test_idx = list(kf.split(np.arange(len(file_list))))[FOLD]
 
-# Load data to get length
-temp_data = np.load(path_path)
-n_samples = len(temp_data)
-del temp_data
+train_file_list, test_file_list = file_list[train_idx], file_list[test_idx]
+train_segment_list, test_segment_list = segment_list[train_idx], segment_list[test_idx]
+train_path_list, test_path_list = path_list[train_idx], path_list[test_idx]
+del file_list, segment_list  # keep a single copy of the data in memory
 
-print(f"Total samples: {n_samples}")
-
-# Generate all fold splits
-splits = list(kf.split(np.arange(n_samples)))
-
-# Select the specified fold
-train_idx, test_idx = splits[FOLD]
-
-print(f"Training samples: {len(train_idx)}")
-print(f"Testing samples: {len(test_idx)}")
+print(f"Training samples: {len(train_file_list)}")
+print(f"Testing samples: {len(test_file_list)}")
+wandb.config.update({"n_train": len(train_idx), "n_test": len(test_idx)})
 
 # ============================================================================
-# DATA TRANSFORMATIONS AND AUGMENTATION
+# SEGMENTATION TARGETS
 # ============================================================================
 
-input_transforms = transforms.Compose([
-    transforms.ToTensor(),
-    transforms.Resize((int(IMAGE_SIZE * 0.5), IMAGE_SIZE))
-])
+def resize_mask(mask, size=(IMAGE_HEIGHT, IMAGE_WIDTH)):
+    """
+    Resize a binary vein mask (1, H, W) without losing thin veins.
 
-output_transforms = transforms.Compose([
-    transforms.ToTensor(),
-    transforms.Resize((int(IMAGE_SIZE * 0.5), IMAGE_SIZE))
-])
+    Downsampling uses adaptive max pooling: a target pixel is vein if any source
+    pixel it covers is vein. Bilinear resizing followed by a 0.5 threshold erases
+    veins of 1 px (at 2x) and thins those of 2 px. The price is a slight widening,
+    at most one target pixel. Upsampling uses nearest neighbour.
+    """
+    if mask.shape[-2] >= size[0] and mask.shape[-1] >= size[1]:
+        return F.adaptive_max_pool2d(mask, size)
+    return F.interpolate(mask[None], size=size, mode="nearest")[0]
 
-augment_transforms = transforms.Compose([
+
+def tubed_skeleton(mask, radius=SKELETON_TUBE_RADIUS):
+    """
+    Tubed skeleton of a binary ground truth mask (Kirchhoff et al. 2024, Alg. 1):
+    skeletonize, dilate with a diamond kernel to make the skeleton tubular, and
+    intersect with the mask so the tube never leaves the vein.
+
+    Args:
+        mask: (1, H, W) binary float tensor.
+
+    Returns:
+        (1, H, W) float32 tensor with 1.0 on the tubed skeleton.
+    """
+    binary = mask[0].numpy() > 0.5
+    tubed = dilation(skeletonize(binary), diamond(radius)) & binary
+    return torch.from_numpy(tubed.astype(np.float32)).unsqueeze(0)
+
+# ============================================================================
+# DATASET CLASS
+# ============================================================================
+
+class CustomDataset(Dataset):
+    """
+    Custom Dataset for vein segmentation training.
+
+    Expected inputs:
+    - file_image: array-like of shape (N, H, W, C) with values in [0, IMAGE_SCALE]
+    - file_segment: boolean array-like of shape (N, H, W) with the vein mask
+    - file_path: array-like of shape (N,) with image paths
+    - augment_transforms: torchvision transforms for augmentation
+    - augment_bool: whether to apply augmentations
+
+    Returns (image (1, IMAGE_HEIGHT, IMAGE_WIDTH), mask (1, H, W), tubed skeleton
+    (1, H, W), path). The tubed skeleton is derived from the mask after augmentation.
+    """
+    def __init__(self, file_image, file_segment, file_path, augment_transforms, augment_bool=False):
+        self.input_img = file_image
+        self.segment = file_segment
+        self.path = file_path
+        self.augment_transforms = augment_transforms
+        self.augment_bool = augment_bool
+
+    def __len__(self):
+        return len(self.input_img)
+
+    def contrast_transform(self, image, contrast):
+        """
+        Apply the given contrast enhancement to the grayscale (channel mean) image.
+
+        Mirrors CLAHE() / transform_image() in transform/image_processing.py:
+        - "Soft": CLAHE (clip_limit=0.1, nbins=128) + median filter
+        - "Strong": CLAHE (clip_limit=0.6, nbins=48) + median filter
+        - None: CLAHE (clip_limit=0.1, nbins=128) without median filter
+
+        Returns a (H, W) grayscale tensor.
+        """
+        image = torch.mean(image, dim=0).numpy()
+
+        if contrast == "Soft" or contrast is None:
+            clahe_image = ski.exposure.equalize_adapthist(image, clip_limit=0.1, nbins=128)
+        elif contrast == "Strong":
+            clahe_image = ski.exposure.equalize_adapthist(image, clip_limit=0.6, nbins=48)
+        else:
+            raise ValueError("Invalid contrast option. Must be None, 'Soft', or 'Strong'.")
+
+        if contrast is not None:
+            clahe_image = ski.filters.median(clahe_image, ski.morphology.disk(2))
+
+        return torch.tensor(clahe_image, dtype=torch.float32)
+
+    def geo_transforms(self, image, segment):
+        """Random rotation (+-5 deg) and optional horizontal flip, applied identically to both tensors."""
+        angle = float(torch.empty(1).uniform_(-5, 5).item())
+        image = TF.rotate(image, angle, interpolation=TF.InterpolationMode.BILINEAR)
+        segment = TF.rotate(segment, angle, interpolation=TF.InterpolationMode.NEAREST)
+
+        if HFLIP and torch.rand(1).item() > 0.5:
+            image, segment = TF.hflip(image), TF.hflip(segment)
+
+        return image, segment
+
+    def __getitem__(self, idx):
+        # Stored arrays are (H, W, C) and (H, W); convert to channel-first float tensors
+        image = torch.from_numpy(self.input_img[idx].astype(np.float32)).permute(2, 0, 1).div(IMAGE_SCALE)
+        image = TF.resize(image, (IMAGE_HEIGHT, IMAGE_WIDTH), antialias=True)
+        segment = resize_mask(torch.from_numpy(self.segment[idx]).float().unsqueeze(0))
+
+        if self.augment_bool:
+            image, segment = self.geo_transforms(image, segment)
+
+        # Foreground mask, taken before photometric augmentation (which can lift the background)
+        mask = image[0] != 0
+
+        # Photometric augmentation runs on the colour image, before the grayscale contrast transform
+        if self.augment_bool:
+            image = self.augment_transforms(image)
+
+        # Contrast enhancement, then zero the background (as transform_image does)
+        image = self.contrast_transform(torch.clamp(image, 0.0, 1.0), CONTRAST)
+        image[~mask] = 0.0
+
+        return image.unsqueeze(0), segment, tubed_skeleton(segment), self.path[idx]
+
+# ============================================================================
+# DATA AUGMENTATION
+# ============================================================================
+
+# Photometric augmentation of the colour image (geometry is handled in geo_transforms).
+augment_transforms = v2.Compose([
     v2.ColorJitter(brightness=0.1, contrast=0.1, saturation=0.1, hue=0.1),
-    v2.GaussianBlur(kernel_size=5, sigma=(0.5, 1.5)),
-    v2.RandomPosterize(bits=8, p=0.1),
-    v2.RandomAutocontrast(p=0.1),
-    v2.RandomAdjustSharpness(sharpness_factor=2.0, p=0.2),
+    v2.RandomApply([v2.GaussianBlur(kernel_size=3, sigma=(0.75, 1.25))], p=0.3),
+    v2.RandomAutocontrast(p=0.2),
+    v2.RandomAdjustSharpness(sharpness_factor=1.5, p=0.2),
     v2.RandomGrayscale(p=0.2),
 ])
 
@@ -341,44 +330,15 @@ augment_transforms = transforms.Compose([
 
 print("\nCreating datasets and dataloaders...")
 
-# Create datasets
-train_dataset = CustomDataset(
-    file_path_input=input_path,
-    file_path_output=output_path,
-    input_transforms=input_transforms,
-    output_transforms=output_transforms,
-    augment_transforms=augment_transforms,
-    augment_bool=True,
-    contrast=CONTRAST,
-)
+train_dataset = CustomDataset(train_file_list, train_segment_list, train_path_list,
+                              augment_transforms, augment_bool=True)
+test_dataset = CustomDataset(test_file_list, test_segment_list, test_path_list,
+                             None, augment_bool=False)
 
-test_dataset = CustomDataset(
-    file_path_input=input_path,
-    file_path_output=output_path,
-    input_transforms=input_transforms,
-    output_transforms=output_transforms,
-    augment_transforms=None,
-    augment_bool=False,
-    contrast=CONTRAST,
-)
-
-# Create dataloaders with subset samplers for the fold
-train_sampler = SubsetRandomSampler(train_idx)
-test_sampler = SubsetRandomSampler(test_idx)
-
-train_dataloader = DataLoader(
-    train_dataset,
-    batch_size=BATCH_SIZE,
-    sampler=train_sampler,
-    num_workers=NUM_WORKERS,
-)
-
-test_dataloader = DataLoader(
-    test_dataset,
-    batch_size=BATCH_SIZE,
-    sampler=test_sampler,
-    num_workers=NUM_WORKERS,
-)
+train_dataloader = DataLoader(train_dataset, batch_size=BATCH_SIZE,
+                              shuffle=True, num_workers=NUM_WORKERS)
+test_dataloader = DataLoader(test_dataset, batch_size=BATCH_SIZE,
+                             shuffle=False, num_workers=NUM_WORKERS)
 
 print(f"Training batches: {len(train_dataloader)}")
 print(f"Testing batches: {len(test_dataloader)}")
@@ -389,31 +349,25 @@ print(f"Testing batches: {len(test_dataloader)}")
 
 if SHOW_PREVIEW or SAVE_PREVIEW:
     print("\nGenerating data preview...")
-    X_batch, y_batch, skel_batch = next(iter(train_dataloader))
-    
-    fig, axes = plt.subplots(2, 4, figsize=(16, 8))
-    ax = axes.flatten()
-    
-    for i in range(8):
-        ax[i].imshow(X_batch[i][0], cmap='gray')
-        ax[i].set_title(f"Input Image {i+1}")
-        ax[i].axis('off')
-        
-        ax[i].imshow(y_batch[i][0], cmap='magma', alpha=0.5)
-        ax[i].set_title(f"Segmentation Mask {i+1}")
-        ax[i].axis('off')
+    image_batch, segment_batch, skeleton_batch, path_batch = next(iter(train_dataloader))
 
-        # Overlay the tubed skeleton used by the skeleton recall term
-        skel = skel_batch[i][0].numpy()
-        ax[i].imshow(np.ma.masked_where(skel == 0, skel), cmap='cool', vmin=0, vmax=1)
-    
+    fig, axes = plt.subplots(2, 4, figsize=(16, 5))
+    for ax in axes.ravel():
+        ax.axis('off')
+    for i, ax in enumerate(axes.ravel()[:len(image_batch)]):
+        ax.imshow(image_batch[i, 0], cmap='gray')
+        ax.imshow(np.ma.masked_equal(segment_batch[i, 0].numpy(), 0), cmap='autumn', alpha=0.4)
+        ax.imshow(np.ma.masked_equal(skeleton_batch[i, 0].numpy(), 0), cmap='cool', vmin=0, vmax=1)
+
     plt.tight_layout()
-    
+
     if SAVE_PREVIEW:
         preview_path = os.path.join(OUTPUT_DIR, f"segmentation_training_preview_fold{FOLD}.png")
         plt.savefig(preview_path, dpi=150, bbox_inches='tight')
         print(f"Preview saved to: {preview_path}")
-    
+
+    wandb.log({"preview/training_data": wandb.Image(fig)})
+
     if SHOW_PREVIEW:
         plt.show()
     else:
@@ -423,77 +377,22 @@ if SHOW_PREVIEW or SAVE_PREVIEW:
 # MODEL ARCHITECTURE
 # ============================================================================
 
-class AddCoords(nn.Module):
+def build_segmentation_model(encoder_weights="imagenet"):
     """
-    A layer that appends normalized x and y coordinate channels (and optionally a radial channel)
-    to the input tensor for CoordConv operations.
+    UNet++ with an EfficientNet-b0 encoder for single-channel (grayscale) input.
+
+    With in_channels=1, smp sums the pretrained RGB filters of the first convolution.
+    That is exactly the response of the RGB network to a gray image copied into all
+    three channels, so the ImageNet features carry over unchanged. No coordinate
+    channels are added: vein segmentation is a local, translation-equivariant problem,
+    and the wing-level shape prior lives in the landmark model instead.
     """
-    def __init__(self, with_r=False):
-        """
-        Args:
-            with_r (bool): Whether to include a radial distance channel sqrt(x^2 + y^2).
-        """
-        super(AddCoords, self).__init__()
-        self.with_r = with_r
-
-    def forward(self, input_tensor):
-        """
-        Args:
-            input_tensor (Tensor): Input of shape (B, C, H, W)
-
-        Returns:
-            Tensor: Output tensor with added coordinate channels.
-        """
-        batch_size, _, height, width = input_tensor.size()
-
-        # Generate normalized x and y coordinates in range [-1, 1]
-        xx_channel = torch.arange(width).repeat(1, height, 1)
-        yy_channel = torch.arange(height).repeat(1, width, 1).transpose(1, 2)
-
-        xx_channel = xx_channel.float() / (width - 1)
-        yy_channel = yy_channel.float() / (height - 1)
-
-        xx_channel = xx_channel * 2 - 1  # Normalize to [-1, 1]
-        yy_channel = yy_channel * 2 - 1
-
-        # Expand to batch size and add channel dimension
-        xx_channel = xx_channel.repeat(batch_size, 1, 1, 1).to(input_tensor.device)
-        yy_channel = yy_channel.repeat(batch_size, 1, 1, 1).to(input_tensor.device)
-
-        # Concatenate coordinates with input
-        coords = torch.cat([input_tensor, xx_channel, yy_channel], dim=1)
-
-        # Optionally add radial distance channel
-        if self.with_r:
-            rr = torch.sqrt(xx_channel ** 2 + yy_channel ** 2)
-            coords = torch.cat([coords, rr], dim=1)
-
-        return coords
-
-
-class CoordConvUnet(nn.Module):
-    """
-    A wrapper around a segmentation model that adds CoordConv channels to the input.
-    """
-    def __init__(self, base_model):
-        """
-        Args:
-            base_model (nn.Module): A segmentation model (e.g., Unet++) with in_channels=3.
-        """
-        super().__init__()
-        self.addcoords = AddCoords(with_r=False)
-        self.base_model = base_model
-
-    def forward(self, x):
-        """
-        Args:
-            x (Tensor): Input tensor of shape (B, 1, H, W) — original image.
-
-        Returns:
-            Tensor: Segmentation output from base model.
-        """
-        x = self.addcoords(x)  # Add x and y coord channels to input
-        return self.base_model(x)
+    return smp.UnetPlusPlus(
+        encoder_name="efficientnet-b0",
+        encoder_weights=encoder_weights,
+        in_channels=1,
+        classes=1,  # Binary vein segmentation (logits)
+    )
 
 
 def load_warmstart_weights(model, weights_path):
@@ -501,185 +400,84 @@ def load_warmstart_weights(model, weights_path):
     Warm-start a model from a state_dict, skipping tensors whose shapes do
     not match the target model (adapted from predictor/landmark.py).
 
-    The segmentation architecture is identical across families, so this is
-    normally a full load. Only when CONTRAST differs between the source
-    model and this run (grayscale vs colour input) is the first convolution
-    skipped and re-initialized.
+    Weights of the previous CoordConv model are converted: the "base_model."
+    prefix of its wrapper is dropped, and of its 3-channel first convolution
+    (image, x, y) only the image channel is kept.
     """
     state_dict = torch.load(weights_path, map_location=DEVICE, weights_only=True)
+    state_dict = {k.removeprefix("base_model."): v for k, v in state_dict.items()}
     model_dict = model.state_dict()
 
-    # Keep every tensor whose shape matches the target model
-    filtered_dict = {
-        k: v for k, v in state_dict.items()
-        if k in model_dict and v.shape == model_dict[k].shape
-    }
+    filtered_dict = {}
+    for k, v in state_dict.items():
+        if k in model_dict and v.dim() == 4 and v.shape[1] == 3 and model_dict[k].shape[1] == 1:
+            v = v[:, :1]  # first convolution of the CoordConv model: keep the image channel
+        if k in model_dict and v.shape == model_dict[k].shape:
+            filtered_dict[k] = v
     skipped = sorted(set(state_dict) - set(filtered_dict))
 
     model_dict.update(filtered_dict)
     model.load_state_dict(model_dict)
-    print(f"Warm-start: loaded {len(filtered_dict)}/{len(state_dict)} tensors from {weights_path}")
+    print(f"Warm-start: loaded {len(filtered_dict)}/{len(model_dict)} tensors from {weights_path}")
     if skipped:
         print(f"Warm-start: skipped (shape mismatch or unknown key): {skipped}")
 
 
-def get_model(retrain=RETRAIN, retrain_weights=RETRAIN_WEIGHTS):
-    """
-    Instantiates the CoordConv-enhanced Unet++ segmentation model.
-
-    With retrain=False the encoder starts from ImageNet weights and the rest
-    of the network from random initialization. With retrain=True the model
-    is warm-started from the state_dict at retrain_weights (e.g. a model
-    trained on another insect family).
-
-    Returns:
-        nn.Module: Fully constructed segmentation model.
-    """
-    # Create the base Unet++ model with EfficientNet-b0 encoder
-    base_model = smp.UnetPlusPlus(
-        encoder_name="efficientnet-b0",
-        encoder_weights="imagenet",
-        in_channels= 1 + 2,  # image channels + 2 coord channels
-        classes=1       # Binary segmentation output
-    )
-
-    # Wrap with CoordConv layer
-    model = CoordConvUnet(base_model).to(DEVICE)
-
-    if retrain:
-        load_warmstart_weights(model, retrain_weights)
-
-    return model
-
 print("\nCreating segmentation model...")
-model = get_model(retrain=RETRAIN, retrain_weights=RETRAIN_WEIGHTS)
 
-print(f"Model created with {sum(p.numel() for p in model.parameters())} parameters")
+model = build_segmentation_model().to(DEVICE)
+
+if RETRAIN:
+    load_warmstart_weights(model, RETRAIN_WEIGHTS)
+
+n_parameters = sum(p.numel() for p in model.parameters())
+print(f"Model created with {n_parameters} parameters")
+wandb.config.update({"n_parameters": n_parameters})
 
 # ============================================================================
-# LOSS FUNCTIONS
+# LOSS FUNCTION
 # ============================================================================
 
-def skeleton_recall_loss(pred, skeleton, smooth=1e-6):
+def soft_dice_loss(probs, target, smooth=1.0):
+    """Soft Dice loss, 1 - Dice, pooled over the batch."""
+    intersection = (probs * target).sum()
+    return 1 - (2.0 * intersection + smooth) / (probs.sum() + target.sum() + smooth)
+
+
+def skeleton_recall_loss(probs, skeleton, smooth=1.0):
     """
-    Skeleton Recall Loss (Kirchhoff et al. 2024, Eq. 1).
-
-    Soft recall of the predicted probabilities on the precomputed tubed skeleton
-    of the ground truth:
+    Skeleton Recall Loss (Kirchhoff et al. 2024, Eq. 1): soft recall of the predicted
+    probabilities on the precomputed tubed skeleton of the ground truth,
 
         L = 1 - sum(Y_skel * pred) / sum(Y_skel)
 
-    The prediction is neither skeletonized nor thresholded. It enters as a
-    continuous probability, which is what makes the term differentiable and what
-    lets the network be pushed to cover the skeleton. Skeletonizing the prediction
-    would reintroduce the GPU-side soft skeletonization this method exists to avoid.
-
-    Args:
-        pred: (B, 1, H, W) probabilities, sigmoid already applied, still attached
-              to the autograd graph.
-        skeleton: (B, 1, H, W) tubed skeleton of the ground truth, from the dataset.
-
-    Returns:
-        Scalar loss in [0, 1], pooled over the batch.
+    The prediction enters as a continuous probability; it is never skeletonized or
+    thresholded, which keeps the term differentiable and cheap.
     """
-    skeleton = skeleton.to(device=pred.device, dtype=pred.dtype)
-
-    # Soft true positives on the skeleton
-    soft_true_positives = torch.sum(pred * skeleton)
-
-    # Actual positives on the skeleton
-    actual_positives = torch.sum(skeleton)
-
-    # Soft recall
-    soft_recall_value = (soft_true_positives + smooth) / (actual_positives + smooth)
-
-    return 1 - soft_recall_value
+    return 1 - ((probs * skeleton).sum() + smooth) / (skeleton.sum() + smooth)
 
 
-def soft_dice_loss(pred, target, smooth=1e-6):
-    """Calculate Dice loss."""
-    # Calculate intersection
-    intersection = (pred * target).sum()
-
-    # Calculate Dice coefficient
-    dice = (2.0 * intersection + smooth) / (pred.sum() + target.sum() + smooth)
-
-    return 1 - dice
-
-
-def binary_focal_loss(logits, target, alpha=0.5, gamma=3.0):
-    """Calculate binary focal loss from raw logits.
-
-    Args:
-        logits: Raw model outputs, before sigmoid.
-        target: Binary targets with values 0 or 1.
-        alpha: Weight for positive examples.
-        gamma: Focusing parameter.
+def custom_loss(logits, target, skeleton):
     """
-    target = target.float()
+    Combined vein loss:
+    BCE_WEIGHT * BCE + DICE_WEIGHT * Dice + SKELETON_WEIGHT * Skeleton Recall.
 
-    # Stable binary cross-entropy from logits
-    bce_loss = F.binary_cross_entropy_with_logits(
-        logits,
-        target,
-        reduction="none",
-    )
-
-    # Convert logits to probabilities of the true class
-    probabilities = torch.sigmoid(logits)
-    p_t = target * probabilities + (1 - target) * (1 - probabilities)
-
-    # Class-balancing weight
-    alpha_t = target * alpha + (1 - target) * (1 - alpha)
-
-    focal_weight = alpha_t * (1 - p_t).pow(gamma)
-
-    return (focal_weight * bce_loss).mean()
-
-def combined_loss(pred, target, skeleton, weight=SKELETON_WEIGHT):
+    Returns the total loss and the three unweighted terms (for logging).
     """
-    Generic loss plus Skeleton Recall Loss (Kirchhoff et al. 2024, Eq. 2).
+    probs = torch.sigmoid(logits)
+    terms = (F.binary_cross_entropy_with_logits(logits, target),
+             soft_dice_loss(probs, target),
+             skeleton_recall_loss(probs, skeleton))
+    total = BCE_WEIGHT * terms[0] + DICE_WEIGHT * terms[1] + SKELETON_WEIGHT * terms[2]
+    return total, terms
 
-        L = L_dice + weight * L_SkelRecall
-
-    Args:
-        pred: raw model output (logits).
-        target: ground truth mask.
-        skeleton: tubed skeleton of the ground truth, from the dataset.
-    """
-
-    probs = torch.sigmoid(pred)                      
-
-    general_loss = binary_focal_loss(pred, target)   
-
-    general_loss = general_loss + soft_dice_loss(probs, target)
-
-    skeleton_loss = skeleton_recall_loss(probs, skeleton)
-
-    return general_loss + weight * skeleton_loss
-
-
-# ----------------------------------------------------------------------------
-# Gradient sanity check
-#
-# The earlier implementation skeletonized the prediction, which detached it from
-# the autograd graph and silently reduced the skeleton term to a constant. This
-# check fails loudly if that ever happens again.
-# ----------------------------------------------------------------------------
 
 def _check_loss_is_differentiable():
-    """Verify that the skeleton term contributes a non-zero gradient."""
-    torch.manual_seed(0)
+    """Verify that the skeleton term alone contributes a non-zero gradient on the skeleton."""
     logits = torch.zeros(2, 1, 16, 16, requires_grad=True)
-    target = torch.zeros(2, 1, 16, 16)
-    target[:, :, 6:10, :] = 1.0
     skeleton = torch.zeros(2, 1, 16, 16)
     skeleton[:, :, 7:9, :] = 1.0
-
-    # Skeleton term alone, so the Dice gradient cannot mask a dead skeleton term
-    loss = skeleton_recall_loss(torch.sigmoid(logits), skeleton)
-    assert loss.requires_grad, "skeleton_recall_loss is detached from the graph"
-    loss.backward()
+    skeleton_recall_loss(torch.sigmoid(logits), skeleton).backward()
     grad_on_skeleton = logits.grad[skeleton > 0].abs().sum().item()
     assert grad_on_skeleton > 0, "skeleton_recall_loss produces no gradient"
     print(f"Loss check: skeleton term is differentiable "
@@ -688,6 +486,46 @@ def _check_loss_is_differentiable():
 
 _check_loss_is_differentiable()
 
+# ============================================================================
+# HELPER FUNCTIONS
+# ============================================================================
+
+def vein_metrics(probs, target, threshold=0.5):
+    """
+    Per-image metrics of the thresholded prediction, (B,) arrays each.
+
+    - dice, iou: overlap of the masks. Both barely change when a vein is cut.
+    - skel_recall: fraction of the ground truth skeleton covered by the prediction
+      (topology sensitivity; drops when veins are broken or missing).
+    - skel_precision: fraction of the predicted skeleton inside the ground truth
+      (drops with spurious branches).
+    - cldice: harmonic mean of both (Shit et al. 2021).
+    - component_error: |connected vein components in prediction - in ground truth|
+      (Betti-0 error). Skeleton recall only loses the length of a gap; a cut vein
+      adds a whole component.
+    Images without veins in the relevant mask give NaN for that metric.
+    """
+    pred = (probs > threshold).squeeze(1).cpu().numpy()
+    true = (target > 0.5).squeeze(1).cpu().numpy()
+    out = {k: [] for k in ("dice", "iou", "skel_recall", "skel_precision", "cldice", "component_error")}
+
+    with np.errstate(invalid="ignore", divide="ignore"):
+        for p, t in zip(pred, true):
+            inter, union = (p & t).sum(), (p | t).sum()
+            recall = (skeletonize(t) & p).sum() / skeletonize(t).sum()
+            precision = (skeletonize(p) & t).sum() / skeletonize(p).sum()
+            out["dice"].append(2 * inter / (p.sum() + t.sum()))
+            out["iou"].append(inter / union)
+            out["skel_recall"].append(recall)
+            out["skel_precision"].append(precision)
+            # clDice is 0 when the prediction misses all veins (no predicted skeleton),
+            # and undefined (NaN) only without ground truth veins
+            p0 = 0.0 if np.isnan(precision) else precision
+            out["cldice"].append(np.nan if np.isnan(recall)
+                                 else 2 * recall * p0 / (recall + p0) if recall + p0 > 0 else 0.0)
+            out["component_error"].append(abs(label(p).max() - label(t).max()))
+
+    return {k: np.array(v, dtype=float) for k, v in out.items()}
 
 # ============================================================================
 # TRAINING SETUP
@@ -696,106 +534,63 @@ _check_loss_is_differentiable()
 def lr_lambda(current_epoch):
     """Learning rate schedule with warmup and cosine decay."""
     if current_epoch < WARMUP_EPOCHS:
-        # Linear warm-up
         return WARMUP_FACTOR + (1 - WARMUP_FACTOR) * (current_epoch / WARMUP_EPOCHS)
-    else:
-        # Cosine decay (max() guards against division by zero when EPOCHS == WARMUP_EPOCHS)
-        progress = (current_epoch - WARMUP_EPOCHS) / max(1, EPOCHS - WARMUP_EPOCHS)
-        return 0.5 * (1 + math.cos(math.pi * progress))
+    progress = (current_epoch - WARMUP_EPOCHS) / max(1, EPOCHS - WARMUP_EPOCHS)
+    return 0.5 * (1 + math.cos(math.pi * progress))
 
 
-# Define optimizer
 optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE)
-
-# Define scheduler
 scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
 
 
 def train_loop(dataloader, model, epoch):
     """Training loop for one epoch."""
     model.train()
-    total_loss = 0
-    total_IoU = 0
-    total_soft_dice_loss = 0
-    total_soft_recall_loss = 0
-    total_batches = len(dataloader)
+    totals = np.zeros(4)  # total, BCE, Dice, SkelRecall
 
-    for batch, (X, y, skel) in enumerate(dataloader):
-        # Move to device
-        X = X.to(DEVICE)
-        y = y.to(DEVICE)
-        skel = skel.to(DEVICE)
+    for img, y, skel, path in dataloader:
+        img, y, skel = img.to(DEVICE), y.to(DEVICE), skel.to(DEVICE)
 
-        # Forward pass
-        pred = model(X)
-        loss = combined_loss(pred, y, skel, weight=SKELETON_WEIGHT)
+        loss, terms = custom_loss(model(img), y, skel)
 
-        # Backpropagation
         loss.backward()
         optimizer.step()
         optimizer.zero_grad()
+        totals += [loss.item()] + [t.item() for t in terms]
 
-        # Calculate metrics (no_grad, so the running sums do not retain the graph)
-        with torch.no_grad():
-            pred = torch.sigmoid(pred)
-
-            total_loss += loss.item()
-            tp, fp, fn, tn = smp.metrics.get_stats(pred > 0.5, y > 0.5, mode='binary')
-            total_IoU += smp.metrics.iou_score(tp, fp, fn, tn).mean()
-            total_soft_dice_loss += soft_dice_loss(pred, y)
-            total_soft_recall_loss += skeleton_recall_loss(pred, skel)
-
-    # Average metrics
-    avg_loss = total_loss / total_batches
-    avg_dice = total_soft_dice_loss / total_batches
-    avg_recall = total_soft_recall_loss / total_batches
-    avg_iou = total_IoU / total_batches
-
-    print(f"Epoch {epoch}: Loss: {avg_loss:.3f}, Dice: {avg_dice:.3f}, "
-          f"SoftSkel-Recall: {avg_recall:.3f}, IoU: {avg_iou:.3f}")
-
+    totals /= len(dataloader)
+    print(f"Training Epoch {epoch}: Loss: {totals[0]:.3f} "
+          f"(BCE {totals[1]:.3f}, Dice {totals[2]:.3f}, SkelRecall {totals[3]:.3f})")
+    wandb.log({"epoch": epoch, "train/loss": totals[0], "train/bce": totals[1],
+               "train/dice_loss": totals[2], "train/skel_recall_loss": totals[3],
+               "train/lr": optimizer.param_groups[0]["lr"]})
     scheduler.step()
 
 
 def test_loop(dataloader, model, epoch):
-    """Validation loop for one epoch."""
+    """Validation loop for one epoch: loss and per-image vein metrics. Returns the metrics."""
     model.eval()
     total_loss = 0
-    total_IoU = 0
-    total_soft_dice_loss = 0
-    total_soft_recall_loss = 0
-    total_batches = len(dataloader)
+    metrics = []
 
     with torch.no_grad():
-        for batch, (X, y, skel) in enumerate(dataloader):
-            # Move to device
-            X = X.to(DEVICE)
-            y = y.to(DEVICE)
-            skel = skel.to(DEVICE)
+        for img, y, skel, path in dataloader:
+            img, y, skel = img.to(DEVICE), y.to(DEVICE), skel.to(DEVICE)
 
-            # Forward pass
-            pred = model(X)
-            loss = combined_loss(pred, y, skel, weight=SKELETON_WEIGHT)
+            logits = model(img)
+            total_loss += custom_loss(logits, y, skel)[0].item()
+            metrics.append(vein_metrics(torch.sigmoid(logits), y))
 
-            # Calculate metrics
-            pred = torch.sigmoid(pred)
+    metrics = {k: float(np.nanmean(np.concatenate([m[k] for m in metrics]))) for k in metrics[0]}
+    metrics["loss"] = total_loss / len(dataloader)
 
-            total_loss += loss.item()
-            tp, fp, fn, tn = smp.metrics.get_stats(pred > 0.5, y > 0.5, mode='binary')
-            total_IoU += smp.metrics.iou_score(tp, fp, fn, tn).mean()
-            total_soft_dice_loss += soft_dice_loss(pred, y)
-            total_soft_recall_loss += skeleton_recall_loss(pred, skel)
-
-    # Average metrics
-    avg_loss = total_loss / total_batches
-    avg_dice = total_soft_dice_loss / total_batches
-    avg_recall = total_soft_recall_loss / total_batches
-    avg_iou = total_IoU / total_batches
-
-    print(f"Validation: Loss: {avg_loss:.3f}, Dice: {avg_dice:.3f}, "
-          f"SoftSkel-Recall: {avg_recall:.3f}, IoU: {avg_iou:.3f}")
-    print("-----------------------------------------------------")
-
+    print(f"Testing {epoch}: Loss: {metrics['loss']:.3f}, Dice: {metrics['dice']:.3f}, "
+          f"IoU: {metrics['iou']:.3f}, Skel recall: {metrics['skel_recall']:.3f}, "
+          f"Skel precision: {metrics['skel_precision']:.3f}, clDice: {metrics['cldice']:.3f}, "
+          f"Component error: {metrics['component_error']:.2f}")
+    print("-------------------")
+    wandb.log({"epoch": epoch, **{f"test/{k}": v for k, v in metrics.items()}})
+    return metrics
 
 # ============================================================================
 # TRAINING
@@ -807,7 +602,7 @@ print(f"{'='*60}\n")
 
 for t in range(EPOCHS):
     train_loop(train_dataloader, model, t)
-    test_loop(test_dataloader, model, t)
+    metrics = test_loop(test_dataloader, model, t)
 
 # ============================================================================
 # SAVE MODEL
@@ -817,77 +612,35 @@ print(f"\n{'='*60}")
 print("SAVING MODEL")
 print(f"{'='*60}\n")
 
-# Save full model
 model_path = os.path.join(OUTPUT_DIR, f"segmentation_fold-{FOLD}.pth")
 torch.save(model, model_path)
 print(f"Full model saved to: {model_path}")
 
-# Save model weights
 weights_path = os.path.join(OUTPUT_DIR, f"segmentation_weights_fold-{FOLD}.pth")
 torch.save(model.state_dict(), weights_path)
 print(f"Model weights saved to: {weights_path}")
 
-# ============================================================================
-# EVALUATION
-# ============================================================================
-
-print(f"\n{'='*60}")
-print("EVALUATING MODEL")
-print(f"{'='*60}\n")
-
-
-def evaluate_model(dataloader, model):
-    """Evaluate model and return metrics."""
-    model.eval()
-    total_loss = 0
-    total_IoU = 0
-    total_soft_dice_loss = 0
-    total_soft_recall_loss = 0
-    total_batches = len(dataloader)
-
-    with torch.no_grad():
-        for batch, (X, y, skel) in enumerate(dataloader):
-            X = X.to(DEVICE)
-            y = y.to(DEVICE)
-            skel = skel.to(DEVICE)
-
-            pred = model(X)
-            loss = combined_loss(pred, y, skel, weight=SKELETON_WEIGHT)
-
-            pred = torch.sigmoid(pred)
-
-            total_loss += loss.item()
-            tp, fp, fn, tn = smp.metrics.get_stats(pred > 0.5, y > 0.5, mode='binary')
-            total_IoU += smp.metrics.iou_score(tp, fp, fn, tn).mean()
-            total_soft_dice_loss += soft_dice_loss(pred, y)
-            total_soft_recall_loss += skeleton_recall_loss(pred, skel)
-
-    avg_loss = total_loss / total_batches
-    avg_dice = total_soft_dice_loss / total_batches
-    avg_recall = total_soft_recall_loss / total_batches
-    avg_iou = total_IoU / total_batches
-
-    metrics = {
-        "loss": avg_loss,
-        "dice_loss": avg_dice.item(),
-        "skeleton_recall_loss": avg_recall.item(),
-        "iou": avg_iou.item()
-    }
-
-    return metrics
-
-
-metrics = evaluate_model(test_dataloader, model)
-
-# Save metrics
+# Metrics of the final epoch on the test fold
 metrics_path = os.path.join(OUTPUT_DIR, f"evaluation_metrics_fold-{FOLD}.json")
 with open(metrics_path, 'w') as f:
     json.dump(metrics, f, indent=2)
+print(f"Evaluation metrics saved to: {metrics_path}")
 
-print("Evaluation Metrics:")
-for key, value in metrics.items():
-    print(f"  {key}: {value:.4f}")
-print(f"\nMetrics saved to: {metrics_path}")
+test_files_path = os.path.join(OUTPUT_DIR, f"segmentation_test_files_fold-{FOLD}_{EXPERIMENT}.npy")
+np.save(test_files_path, np.asarray([str(x) for x in test_path_list]))
+print(f"Test file list saved to: {test_files_path}")
+
+# Upload the weights and test file list as a versioned model artifact. The metadata holds
+# the final test metrics and the weights' MD5, which the landmark runs record as
+# "segmentation_weights_md5" to identify the segmentation model they were trained with.
+if WANDB_LOG_MODEL:
+    with open(weights_path, "rb") as f:
+        weights_md5 = hashlib.md5(f.read()).hexdigest()
+    artifact = wandb.Artifact(f"segmentation-{EXPERIMENT}-fold{FOLD}", type="model",
+                              metadata={**metrics, "weights_md5": weights_md5})
+    artifact.add_file(weights_path)
+    artifact.add_file(test_files_path)
+    run.log_artifact(artifact)
 
 # ============================================================================
 # VISUALIZATION
@@ -895,42 +648,38 @@ print(f"\nMetrics saved to: {metrics_path}")
 
 if SHOW_PREVIEW or SAVE_PREVIEW:
     print("\nGenerating prediction visualization...")
-    
     model.eval()
-    test_input, ground_truth, _ = next(iter(test_dataloader))
-    test_output = model(test_input.to(DEVICE))
+    test_input, ground_truth, _, _ = next(iter(test_dataloader))
+    with torch.no_grad():
+        prediction = torch.sigmoid(model(test_input.to(DEVICE))).cpu()
 
-    fig, ax = plt.subplots(8, 4, figsize=(12, 12))
-    
-    for i in range(min(8, len(test_input))):
-        ax[i][0].imshow(test_input[i][0], cmap='gray')
-        ax[i][0].set_title("Input Image")
-        ax[i][0].axis('off')
-
-        ax[i][1].imshow(torch.sigmoid(test_output[i][0]).detach().cpu().numpy(), cmap="gist_yarg")
-        ax[i][1].set_title("Predicted Mask")
-        ax[i][1].axis('off')
-
-        ax[i][2].imshow(ground_truth[i][0], cmap="gist_yarg")
-        ax[i][2].set_title("Ground Truth")
-        ax[i][2].axis('off')
-
-        diff = ground_truth[i][0] - torch.sigmoid(test_output[i][0]).detach().cpu().numpy()
-        ax[i][3].imshow(diff, cmap='seismic', vmin=-1, vmax=1)
-        ax[i][3].set_title("Difference")
-        ax[i][3].axis('off')
+    n = min(8, len(test_input))
+    fig, axes = plt.subplots(n, 4, figsize=(12, 1.6 * n), squeeze=False)
+    for i in range(n):
+        panels = [(test_input[i, 0], "gray", "Input Image", None),
+                  (prediction[i, 0], "gist_yarg", "Predicted Mask", None),
+                  (ground_truth[i, 0], "gist_yarg", "Ground Truth", None),
+                  (ground_truth[i, 0] - prediction[i, 0], "seismic", "Difference", (-1, 1))]
+        for ax, (data, cmap, title, lim) in zip(axes[i], panels):
+            ax.imshow(data, cmap=cmap, vmin=lim and lim[0], vmax=lim and lim[1])
+            ax.set_title(title)
+            ax.axis('off')
 
     plt.tight_layout()
-    
+
     if SAVE_PREVIEW:
         viz_path = os.path.join(OUTPUT_DIR, f"predictions_fold-{FOLD}.png")
         plt.savefig(viz_path, dpi=150, bbox_inches='tight')
         print(f"Predictions visualization saved to: {viz_path}")
-    
+
+    wandb.log({"preview/predictions": wandb.Image(fig)})
+
     if SHOW_PREVIEW:
         plt.show()
     else:
         plt.close()
+
+wandb.finish()
 
 print(f"\n{'='*60}")
 print("TRAINING COMPLETE")

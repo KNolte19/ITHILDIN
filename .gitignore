@@ -19,3 +19,6 @@ analysis/temp/output.csv
 /wireframes
 *.ipynb
 /training/data_othergenus
+/wandb
+/training/data_mosquito
+/training/data_combined

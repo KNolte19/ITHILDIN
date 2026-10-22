@@ -53,7 +53,7 @@ def save_tps(dataframe, output_path, filenames=None):
 
             
 
-def save_sliders(sliders_path, N_semi=None, slm_p_connection=None, family="mosquito"):
+def save_sliders(sliders_path, N_semi=None, slm_p_connection=None, family="culicidae"):
     """
     Generates the 3-column matrix for geomorph from a list of curve paths.
     Each path is a list of R-indices (1-based).
@@ -95,7 +95,7 @@ def save_sliders(sliders_path, N_semi=None, slm_p_connection=None, family="mosqu
     pd.DataFrame(sliders).to_csv(sliders_path, index=False, header=False)
 
 
-def run_r_analysis(dataframe, semilandmark, script_name, N_semi=CONFIG["N_semilandmarks"], slm_p_connection=CONFIG["semilandmarks_per_connection"], filenames=None, family="mosquito", consensus_path=None):
+def run_r_analysis(dataframe, semilandmark, script_name, N_semi=CONFIG["N_semilandmarks"], slm_p_connection=CONFIG["semilandmarks_per_connection"], filenames=None, family="culicidae", consensus_path=None):
     
     input_path_csv = os.path.join(CONFIG["root_path"], "analysis", "temp", "input.csv")
     input_path_tps = os.path.join(CONFIG["root_path"], "analysis", "temp", "input.tps")
@@ -133,14 +133,14 @@ def run_r_analysis(dataframe, semilandmark, script_name, N_semi=CONFIG["N_semila
     return pd.read_csv(output_path, sep=",")
 
 # Wrapper functions
-def procrustes_analysis(dataframe, filenames=None, family="mosquito", consensus_path=None):
+def procrustes_analysis(dataframe, filenames=None, family="culicidae", consensus_path=None):
     return run_r_analysis(dataframe, False, "procrustes.R", filenames=filenames, family=family, consensus_path=consensus_path)
 
-def procrustes_semilandmark_analysis(dataframe, N_semi=CONFIG["N_semilandmarks"], slm_p_connection=CONFIG["semilandmarks_per_connection"], filenames=None, family="mosquito", consensus_path=None):
+def procrustes_semilandmark_analysis(dataframe, N_semi=CONFIG["N_semilandmarks"], slm_p_connection=CONFIG["semilandmarks_per_connection"], filenames=None, family="culicidae", consensus_path=None):
     return run_r_analysis(dataframe, True, "procrustes_semilandmarks.R", N_semi=N_semi, slm_p_connection=slm_p_connection, filenames=filenames, family=family, consensus_path=consensus_path)
 
-def anova_analysis(dataframe, filenames=None, family="mosquito"):
+def anova_analysis(dataframe, filenames=None, family="culicidae"):
     return run_r_analysis(dataframe, False, "anova.R", filenames=filenames, family=family)
 
-def anova_semilandmark_analysis(dataframe, N_semi=CONFIG["N_semilandmarks"], slm_p_connection=CONFIG["semilandmarks_per_connection"], filenames=None, family="mosquito"):
+def anova_semilandmark_analysis(dataframe, N_semi=CONFIG["N_semilandmarks"], slm_p_connection=CONFIG["semilandmarks_per_connection"], filenames=None, family="culicidae"):
     return run_r_analysis(dataframe, True, "anova.R", N_semi=N_semi, slm_p_connection=slm_p_connection, filenames=filenames, family=family)

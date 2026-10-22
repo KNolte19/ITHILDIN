@@ -1,143 +1,132 @@
-# Landmark Training Data Preparation Checklist
+# Train the Landmark Model
 
-Use this checklist to ensure you have everything ready before running the scripts. We have prepared a small sample dataset in `training/example/` for testing the training scripts before using your own data. The data generation scripts will create the necessary .npy files in the correct format. Make sure to run those scripts first and verify the output files are created in `training/example/` before proceeding with training. Please note that the sample dataset is very small and is only meant for testing the training pipeline, so don't expect good performance from models trained on this data. It's just to ensure that the training scripts are working correctly with the expected input format. If you want to then train. on your own data use can use the same data scheme as the example dataset, but replace the images and annotations with your own.
+The landmark model predicts the landmark positions from the image plus the vein segmentation. **You need a trained segmentation model first**, so do the [segmentation guide](GUIDE_segmentation.md) before this one.
 
-## For Landmark Training Data
+All commands are run from the repository root, with the environment activated and `wandb` installed (see the segmentation guide).
 
-### Before You Start
-- [ ] I have trained the segmentation model on my data
-- [ ] I have raw wing images in a supported format (JPG, PNG, TIFF)
-- [ ] I have a CSV file with landmark annotations (see below)
-- [ ] I know how many landmarks per image 
-- [ ] I have chosen a name for my experiment (e.g., "example")
+## 1. Test run with the example data (about 5 minutes)
 
-### CSV File Requirements
+The example in `training/example/landmark/` has 6 images with 15 landmarks each. You also need `training/example/segmentation_weights_fold-0.pth` from the segmentation test run.
 
-- [ ] CSV has column: `filename` (e.g., "image001.jpg")
-- [ ] CSV has coordinate columns starting from 0 in pixel values: `X_0, Y_0, X_1, Y_1, ...`
-- [ ] Number of X/Y pairs matches my landmark count
-- [ ] All filenames in CSV match actual image files
+**a) Create the heatmaps and training arrays**
 
-#### Example CSV Format
-```csv
-filename,X_0,Y_0,X_1,Y_1,X_2,Y_2,
-image001.jpg,1013,207,749,319,255,626,
-image002.jpg,902,198,625,322,139,667,
+```bash
+python training/generate_landmark_data.py --experiment example --n-landmarks 15
 ```
 
-### Folder Structure Setup
-
-- [ ] Created folder: `training/example/landmark/image_raw/`
-- [ ] Copied all raw images to `image_raw/`
-- [ ] Placed annotations CSV at: `training/example/landmark/landmark_annotations.csv`
-- [ ] Verified filenames match between folder and CSV
-
-#### Example Structure
-```
-training/
-  └── example/
-      └── landmark/
-          ├── image_raw/
-          │   ├── image001.jpg
-          │   └── ...
-          └── landmark_annotations.csv
-```
-
-### Step 1: Process Raw Images
-
-- [ ] Run the image processing script to align and normalize images:
-    ```bash
-    python training/generate_landmark_data.py --experiment example --n-landmarks 15 --process-only
-    ```
-
-- [ ] Confirm that `training/example/landmark/image_processed/` contains processed images
-
-### Step 2: Generate Landmark Heatmaps
-
-- [ ] The script above will also generate heatmaps for each image in `training/example/landmark/landmark_heatmaps/`
-- [ ] For each image, you should see `{name}_map.npy` and `{name}_coords.npy`
-
-### Step 3: Create Training Arrays
-
-- [ ] Run the script to generate the .npy arrays for training:
-    ```bash
-    python training/generate_landmark_data.py --experiment example --n-landmarks 15 --arrays-only
-    ```
-
-- [ ] Confirm that the following files exist in `training/example/`:
-  - [ ] `forlandmark_example_paths.npy`
-  - [ ] `forlandmark_example_images.npy`
-  - [ ] `forlandmark_example_heatmap.npy`
-- [ ] Loaded arrays in Python to verify shapes are correct
-- [ ] Visually inspected a few samples to ensure quality
-
----
-
-## Common Issues Checklist
-
-If the script reports errors, check:
-
-### File Not Found Errors
-- [ ] All paths are spelled correctly
-- [ ] Folders exist in the right locations
-- [ ] No typos in experiment name
-- [ ] Files have correct extensions
-
-### Missing Annotations
-- [ ] Every image has an entry in the CSV
-- [ ] Filenames match exactly (including extension)
-- [ ] No extra spaces in filenames
-
-### Format Errors
-- [ ] Images are in supported formats
-- [ ] CSV is properly formatted (no missing commas), file should be semicolon `;` separated and not tab or comma separated
-- [ ] Coordinate columns are named correctly
-
-### Memory Errors
-- [ ] Not processing too many images at once
-- [ ] Images aren't excessively large
-- [ ] Have at least 8GB RAM available
-
----
-
-## Train the Landmark Model Locally
-1. Update the script to use your experiment name and provide the path to the segmentation model
-2. Run the appropriate training script or use the colab link:
-    ```bash
-    python training/train_landmark_model_local.py
-    ```
-
-Alternatively you can also use the Colab notebook for training the landmark model. We provided the already generated arrays and pretrained models in the Google Drive folder, so you can directly run the training cells without having to prepare your own data first. Note that the dataset there are larger to give you a better idea of the training process and expected performance, but you can also replace those with your own data by following the same data scheme as the example dataset.
-
-- [Train Landmark Model](https://drive.google.com/drive/folders/1_rAI4mhnU5WG1cFDbFC4SGefEG_6-bmL?usp=share_link)
-
----
-
-## Contrast Processing (CONTRAST)
-
-The training script mirrors the deployment pipeline, which feeds the landmark model and the segmentation model separately processed images. There are therefore two settings in the configuration section:
-
-- `CONTRAST` — the image the **landmark model** sees. Deployment always uses `"Soft"` for the landmark model, so leave this at `"Soft"`.
-- `SEGMENTATION_CONTRAST` — the image fed to the frozen **segmentation model** that supplies the wing mask. This must match both the `CONTRAST` that `SEGMENTATION_WEIGHTS` was trained with and the family's `segmentation_contrast` entry in `config_loader.py` (default `"Soft"`).
-
-Both accept `"Soft"` (CLAHE clip 0.1), `"Strong"` (CLAHE clip 0.6), or `None` (no CLAHE/median filtering, 3-channel colour image). Input layers are sized automatically. With the default configuration both are `"Soft"`, and the image is processed only once.
-
-## Transfer Learning (RETRAIN)
-
-Both the local script and the Colab notebook can warm-start the landmark model from an already trained model instead of training from scratch. This is especially useful for the landmark model: wing landmark patterns are similar across insect families, so starting from an existing model usually converges faster and needs far fewer annotated images.
-
-In the configuration section, set:
+**b) Edit the settings** at the top of `training/train_landmark_model_local.py`:
 
 ```python
-RETRAIN = True
-RETRAIN_WEIGHTS = "./training/models_psycho/landmark_weights_fold-0_data_psycho.pth"
+EXPERIMENT = "example"
+N_LANDMARKS = 15
+EPOCHS = 2
+RETRAIN = False
+WANDB_MODE = "disabled"
 ```
 
-- `RETRAIN = False` (default): the Hourglass model is trained from random initialization.
-- `RETRAIN = True`: all layers are initialized from the state_dict at `RETRAIN_WEIGHTS`. The loading is shape-aware: if the source model was trained with a different number of landmarks (e.g. mosquito 17, psychodidae 12, tsetse 11, drosophila 14), only the final output head is skipped and re-initialized, and the script prints exactly which tensors were skipped.
+**c) Train**
 
-Trained landmark weights for several families ship in `training/models_mosquito/`, `training/models_psycho/`, `training/models_tsetse/`, and `training/models_drosophila/`.
+```bash
+python training/train_landmark_model_local.py
+```
 
-Note that the trained segmentation model (`SEGMENTATION_WEIGHTS`) is a separate, mandatory input: it provides the wing mask channel and is never trained by the landmark script.
+Output: `training/example/landmark_weights_fold-0_example.pth`
 
----
+## 2. Train on your own data
+
+Use the same dataset name as in the segmentation guide (e.g. `data_myfly`).
+
+**a) Add your raw images and the annotation file**
+
+```bash
+mkdir -p training/example/landmark/image_raw
+cp /path/to/your/images/* training/example/landmark/image_raw/
+cp /path/to/landmarks.csv training/example/landmark/landmark_annotations.csv
+```
+
+The CSV is **semicolon-separated** with pixel coordinates in the *raw* images. List all X columns first, then all Y columns, counting from 0:
+
+```csv
+filename;X_0;X_1;X_2;Y_0;Y_1;Y_2
+image001.jpg;537;568;492;376;445;419
+image002.jpg;573;595;527;325;404;359
+```
+
+Every filename must match an image in `image_raw/` exactly, including the extension. See `training/example/landmark/landmark_annotations.csv` for a full example.
+
+**b) Create the heatmaps and training arrays** (replace `17` with your number of landmarks)
+
+```bash
+python training/generate_landmark_data.py --experiment example --n-landmarks 17
+```
+
+Check a few images in `training/example/landmark/image_processed/` to make sure the wings were cropped correctly.
+
+**c) Edit the settings** in `training/train_landmark_model_local.py`:
+
+```python
+EXPERIMENT = "example"
+N_LANDMARKS = 17      # same as --n-landmarks
+RETRAIN = True        # start from an existing model: faster, needs fewer images
+RETRAIN_WEIGHTS = "./training/data_mosquito/landmark_weights_fold-0_data_mosquito.pth"
+WANDB_MODE = "offline"  # or "online" after running `wandb login`
+```
+
+`SEGMENTATION_WEIGHTS` automatically points to `training/data_myfly/segmentation_weights_fold-0.pth` from the segmentation guide.
+
+**d) Train**
+
+```bash
+python training/train_landmark_model_local.py
+```
+
+Output: `training/example/landmark_weights_fold-0_data_myfly.pth`
+
+## Settings you may need to change
+
+| Setting | What it does |
+|---|---|
+| `N_LANDMARKS` | Must match the number of landmarks in your CSV. |
+| `CONTRAST` | Must be the **same** as in the segmentation script and the family's `"contrast"` entry in `config_loader.py`. |
+| `RETRAIN` / `RETRAIN_WEIGHTS` | Start from an existing model. If the landmark count differs (mosquito 17, psychodidae 12, tsetse 11, drosophila 14), only the output layer is re-initialised and the script prints what was skipped. |
+| `EPOCHS`, `BATCH_SIZE` | Lower `BATCH_SIZE` if you run out of GPU memory. |
+| `HFLIP` | Randomly mirrors wings. Keep `True` if your data contains both left and right wings. |
+
+## 3. Use your models in the app
+
+Add your family to `config_loader.py`. The easiest way is to copy an existing block (e.g. `TSETSE_CONFIG`) and change:
+
+```python
+"family": "myfly",
+"contrast": None,   # same as CONTRAST in both training scripts
+"model_paths": {
+    "segmentation": "training/example/segmentation_weights_fold-0.pth",
+    "landmark": "training/example/landmark_weights_fold-0_data_myfly.pth",
+    "classification": "training/example/mosquito_classifier_1_evaluation.pth",  # placeholder
+},
+"has_classification": False,
+"N_landmarks": 17,
+# plus: orientation indices, allowed_connections, semilandmarks_per_connection
+```
+
+Then add it to `AVAILABLE_FAMILIES` at the bottom of the file:
+
+```python
+"example": MYFLY_CONFIG,
+```
+
+Test it:
+
+```bash
+python analyse_folder.py training/example/landmark/image_raw --family myfly
+```
+
+## Common errors
+
+| Error | Fix |
+|---|---|
+| File not found | Check the dataset name: folder, `--experiment` and `EXPERIMENT` must be identical. |
+| Missing annotations / KeyError | Filenames in the CSV and `image_raw/` must match exactly. The CSV must use `;` as separator. |
+| Shape mismatch on the landmark count | `N_LANDMARKS`, `--n-landmarks` and the CSV columns must agree. |
+| Out of memory | Lower `BATCH_SIZE`. |
+

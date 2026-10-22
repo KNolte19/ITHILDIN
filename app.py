@@ -36,12 +36,40 @@ app.config["STATIC_FOLDER"] = "static"
 app.config["REQUESTS"] = "static/requests"
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", "Apfelkuchen")
 
-# How long (seconds) to keep temporary (non-consented) sessions before auto-deletion
+# How long (seconds) to keep images of temporary (non-consented) sessions before auto-deletion
 TEMP_SESSION_TTL = 600  # 10 minutes
+
+# Set ITHILDIN_TEMP_CLEANUP=0 to never delete images (e.g. when self-hosting)
+TEMP_CLEANUP_ENABLED = os.environ.get("ITHILDIN_TEMP_CLEANUP", "1").strip().lower() not in ("0", "false", "no", "off")
+
+# Only these files are removed for non-consented sessions; CSV, TPS and JSON results are always kept
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".tif", ".tiff")
+
+
+def delete_session_images(request_dir):
+    """
+    Delete the image files in a request's processed/ directory, keeping all result files.
+
+    Args:
+        request_dir (str): Absolute path to the request_<id> directory
+
+    Returns:
+        int: Number of deleted image files
+    """
+    processed_dir = os.path.join(request_dir, "processed")
+    if not os.path.isdir(processed_dir):
+        return 0
+
+    deleted = 0
+    for entry in os.scandir(processed_dir):
+        if entry.is_file() and entry.name.lower().endswith(IMAGE_EXTENSIONS):
+            os.remove(entry.path)
+            deleted += 1
+    return deleted
 
 
 def _cleanup_expired_sessions():
-    """Background thread: delete temporary request directories older than TEMP_SESSION_TTL."""
+    """Background thread: delete images of temporary sessions older than TEMP_SESSION_TTL."""
     while True:
         time.sleep(60)  # check every minute
         try:
@@ -61,16 +89,26 @@ def _cleanup_expired_sessions():
                     if not meta.get("allow_storage", True):
                         age = now - meta.get("created_at", now)
                         if age >= TEMP_SESSION_TTL:
-                            shutil.rmtree(entry.path, ignore_errors=True)
-                            app.logger.info(f"Auto-deleted expired temp session: {entry.name}")
+                            deleted = delete_session_images(entry.path)
+                            if deleted:
+                                app.logger.warning(f"Auto-deleted {deleted} images of expired temp session: {entry.name} (results kept)")
                 except Exception as e:
                     app.logger.warning(f"Cleanup error for {entry.name}: {e}")
         except Exception as e:
             app.logger.warning(f"Background cleanup error: {e}")
 
 
-_cleanup_thread = threading.Thread(target=_cleanup_expired_sessions, daemon=True)
-_cleanup_thread.start()
+if TEMP_CLEANUP_ENABLED:
+    _cleanup_thread = threading.Thread(target=_cleanup_expired_sessions, daemon=True)
+    _cleanup_thread.start()
+else:
+    app.logger.warning("ITHILDIN_TEMP_CLEANUP is disabled: images of non-consented sessions are never deleted")
+
+
+@app.context_processor
+def inject_cleanup_setting():
+    """Make the cleanup switch available to all templates."""
+    return {"temp_cleanup": TEMP_CLEANUP_ENABLED}
 
 
 def get_identifier():
@@ -122,8 +160,8 @@ def search_session():
         
         # Determine family and has_classifier from the data
         # Try to detect from path or use default
-        family = "mosquito"  # Default
-        has_classifier = True  # Default for mosquito
+        family = "culicidae"  # Default
+        has_classifier = True  # Default for culicidae
         
         # Try to detect family from available columns
         if "CNN_Predicted_Taxa" not in prediction_df.columns:
@@ -190,14 +228,14 @@ def upload_folder():
 
     Expected form data:
         file: Multiple image files (.jpg, .jpeg, .png, .tif, .tiff)
-        family: Selected insect family (mosquito, drosophila, tsetse)
+        family: Selected insect family (culicidae, drosophilidae, glossinidae, psychodidae)
     """
     # Read long-term storage consent (checkbox sends "on" when checked)
     allow_storage = request.form.get("allow_long_term_storage", "off") == "on"
     session["allow_storage"] = allow_storage
 
     # Get selected family (default to mosquito for backward compatibility)
-    selected_family = request.form.get("family", "mosquito")
+    selected_family = request.form.get("family", "culicidae")
     
     if selected_family not in AVAILABLE_FAMILIES:
         return "Invalid insect family selection.", 400
@@ -253,12 +291,25 @@ def upload_folder():
         for filename in file_name_list
     ]
 
-    # Run ITHILDIN prediction pipeline on each image with family parameter
+    # Run ITHILDIN prediction pipeline on each image with family parameter.
+    # Images that fail (e.g. corrupt/unreadable files) are skipped and reported to the user.
+    skipped_files = []
     for i, file in enumerate(files):
         image_id = f"{session['identifier']}-{str(i+1).zfill(2)}"
-        main.run_prediction(file, save_path=processed_file_name_list[i], family=selected_family, image_id=image_id, bg_session=bgremove_session)
+        try:
+            main.run_prediction(file, save_path=processed_file_name_list[i], family=selected_family, image_id=image_id, bg_session=bgremove_session)
+        except Exception:
+            app.logger.exception(f"Skipping {file.filename} in session {session['identifier']} due to processing error")
+            skipped_files.append(file.filename)
 
-    app.logger.info(f"Processing complete for session {session['identifier']} ({len(files)} images)")
+    num_processed = len(files) - len(skipped_files)
+    app.logger.info(f"Processing complete for session {session['identifier']} ({num_processed} images, {len(skipped_files)} skipped)")
+
+    if num_processed == 0:
+        error = "No images could be processed."
+        if skipped_files:
+            error += " Skipped due to a processing error: " + ", ".join(skipped_files)
+        return render_template("upload.html", families=list(AVAILABLE_FAMILIES.keys()), error=error), 400
 
     # Generate dataframe from prediction results
     prediction_df = utils.json_to_dataframe(session["request_path_processed"], semilandmark=True, family=session["family"], with_lm_predictions=False, coordinate_type="unscaled")
@@ -286,7 +337,8 @@ def upload_folder():
         family=selected_family,
         has_classifier=has_classifier,
         allow_storage=allow_storage,
-        num_images=len(files)
+        num_images=num_processed,
+        skipped_files=skipped_files
     )
 
 
@@ -298,7 +350,7 @@ def cleanup_session():
 
     Called automatically via navigator.sendBeacon when the user leaves the
     predictions page.  Only image files inside the ``processed/`` sub-directory
-    are removed; CSV / TPS result files are kept so the user can still
+    are removed; CSV / TPS / JSON result files are kept so the user can still
     retrieve them via the session-search feature.
 
     Returns:
@@ -310,12 +362,11 @@ def cleanup_session():
     if not identifier or identifier == "example":
         return make_response("", 204)
 
-    if not allow_storage:
+    if not allow_storage and TEMP_CLEANUP_ENABLED:
         request_dir = os.path.join(app.root_path, "static", "requests", f"request_{identifier}")
-        processed_dir = os.path.join(request_dir, "processed")
-        if os.path.isdir(processed_dir):
-            shutil.rmtree(processed_dir, ignore_errors=True)
-            app.logger.info(f"Deleted processed images for temp session: {identifier}")
+        deleted = delete_session_images(request_dir)
+        if deleted:
+            app.logger.warning(f"Deleted {deleted} images of temp session on page leave: request_{identifier} (results kept)")
 
     return make_response("", 204)
 
@@ -332,7 +383,7 @@ def get_example():
         str: Rendered predictions page with example data
     """
     session["identifier"] = "example"
-    session["family"] = "mosquito"  
+    session["family"] = "culicidae"  
 
     example_path = os.path.join(
         app.config["STATIC_FOLDER"], "example", "coordinates_example.csv"
@@ -344,7 +395,7 @@ def get_example():
         "predictions.html", 
         predictions=prediction_dict, 
         request="Example",
-        family="mosquito",
+        family="culicidae",
         has_classifier=True,
         allow_storage=True,
         num_images=len(prediction_dict)

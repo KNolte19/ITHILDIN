@@ -28,7 +28,7 @@ from transform import (
 import utils
 
 
-def run_prediction(file, save_path="test", family="mosquito", timing_info=None, stream=True, save_image=True, num_landmarks_ref="default", image_id=None, bg_session=None):
+def run_prediction(file, save_path="test", family="culicidae", timing_info=None, stream=True, save_image=True, num_landmarks_ref="default", image_id=None, bg_session=None):
     """
     Run complete wing analysis pipeline on an input image.
 
@@ -110,7 +110,7 @@ def run_prediction(file, save_path="test", family="mosquito", timing_info=None, 
     # Step 4: Species classification (only for families that support it)
     predicted_species = None
     predicted_species_proba = None
-    if CONFIG["has_classification"] and family in ["mosquito"]: #TODO: Add this to config for other families when available
+    if CONFIG["has_classification"] and family in ["culicidae"]: #TODO: Add this to config for other families when available
         step_start = time.time()
         image_classifier = image_processing.transform_image(
             image_aligned,
@@ -204,9 +204,9 @@ def run_prediction(file, save_path="test", family="mosquito", timing_info=None, 
         "scaled_centroid": float(centroid_size),
         "orientation": orientation,
         "cnn_prediction": {
-            "top": str(predicted_species) if CONFIG["has_classification"] and family in ["mosquito"] else None, #TODO: Add this to config for other families when available
-            "score": float(predicted_species_proba) if CONFIG["has_classification"] and family in ["mosquito"] else None, #TODO: Add this to config for other families when available
-            "map": predictions_cnn_map if CONFIG["has_classification"] and family in ["mosquito"] else None, #TODO: Add this to config for other families when available
+            "top": str(predicted_species) if CONFIG["has_classification"] and family in ["culicidae"] else None, #TODO: Add this to config for other families when available
+            "score": float(predicted_species_proba) if CONFIG["has_classification"] and family in ["culicidae"] else None, #TODO: Add this to config for other families when available
+            "map": predictions_cnn_map if CONFIG["has_classification"] and family in ["culicidae"] else None, #TODO: Add this to config for other families when available
         },
     }
 

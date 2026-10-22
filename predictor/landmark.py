@@ -1,22 +1,27 @@
 """
 Landmark detection model for wing anatomical feature localization.
 
-This module defines a custom CNN architecture for predicting anatomical
-landmark positions on insect wings. The model uses both the original image
-and segmentation mask as inputs to improve localization accuracy.
+This module defines the stacked Hourglass network (Newell et al. 2016) trained by
+train_landmark_model_local_v2.py. The model uses both the image and the vein
+probability map of the segmentation model as inputs.
 
 Architecture features:
-- CoordConv layers for spatial awareness
-- Multi-scale feature extraction
-- Heatmap-based landmark prediction
+- CoordConv stem for spatial awareness
+- Stacked hourglasses with intermediate supervision
+- Linear heatmap heads, upsampled to the input resolution
+
+The classes below must stay identical to the architecture in
+train_landmark_model_local_v2.py, or the trained weights will not load.
 """
 
-import segmentation_models_pytorch as smp
 import torch
 import torch.nn.functional as F
 from torch import nn
 
 from config_loader import get_config
+
+HM_STRIDE = 2  # Stride of the stem; not stored in the weights (HM_STRIDE in the training script)
+
 
 # ---------------------- Custom Layers ---------------------- #
 class CoordConv(nn.Module):
@@ -26,200 +31,141 @@ class CoordConv(nn.Module):
     """
     def __init__(self, in_channels, out_channels, kernel_size=3, stride=1, padding=1):
         super(CoordConv, self).__init__()
-        # Add 2 to in_channels to account for x and y coordinate channels
         self.conv = nn.Conv2d(in_channels + 2, out_channels, kernel_size, stride, padding)
 
     def forward(self, x):
         batch_size, _, height, width = x.size()
-        device = x.device
-
-        # Generate x and y coordinate grids normalized to [-1, 1]
-        yy_channel, xx_channel = torch.meshgrid(
-            torch.linspace(-1, 1, height, device=device),
-            torch.linspace(-1, 1, width, device=device),
+        yy, xx = torch.meshgrid(
+            torch.linspace(-1, 1, height, device=x.device),
+            torch.linspace(-1, 1, width, device=x.device),
             indexing="ij"
         )
-
-        # Expand to batch size
-        xx_channel = xx_channel.unsqueeze(0).expand(batch_size, 1, height, width)
-        yy_channel = yy_channel.unsqueeze(0).expand(batch_size, 1, height, width)
-
-        # Concatenate coordinate channels to input
-        coord_channels = torch.cat([xx_channel, yy_channel], dim=1)
-        x = torch.cat([x, coord_channels], dim=1)
-
-        return self.conv(x)
+        coords = torch.stack([xx, yy]).unsqueeze(0).expand(batch_size, 2, height, width)
+        return self.conv(torch.cat([x, coords], dim=1))
 
 
-class ConvBlock(nn.Module):
-    """
-    A basic convolutional block: Conv2d -> GroupNorm -> LeakyReLU.
-    """
-    def __init__(self, in_channels, out_channels, kernel_size=3, stride=1, padding=1):
-        super(ConvBlock, self).__init__()
-        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size, stride, padding)
-        self.bn = nn.GroupNorm(num_groups=8, num_channels=out_channels)
-        self.relu = nn.LeakyReLU(inplace=True)
+def norm_relu(channels):
+    """GroupNorm + ReLU; GroupNorm instead of BatchNorm because of the small batch size."""
+    return nn.Sequential(nn.GroupNorm(8, channels), nn.ReLU(inplace=True))
+
+
+class Residual(nn.Module):
+    """Pre-activation bottleneck residual block (Newell et al. 2016, Fig. 4)."""
+    def __init__(self, in_channels, out_channels):
+        super().__init__()
+        mid = out_channels // 2
+        self.body = nn.Sequential(
+            norm_relu(in_channels), nn.Conv2d(in_channels, mid, 1),
+            norm_relu(mid), nn.Conv2d(mid, mid, 3, padding=1),
+            norm_relu(mid), nn.Conv2d(mid, out_channels, 1),
+        )
+        self.skip = nn.Identity() if in_channels == out_channels else nn.Conv2d(in_channels, out_channels, 1)
 
     def forward(self, x):
-        return self.relu(self.bn(self.conv(x)))
+        return self.body(x) + self.skip(x)
 
 
 class Hourglass(nn.Module):
     """
-    Hourglass network for landmark localization, enhanced with CoordConv and segmentation map conditioning.
+    One recursive hourglass module: a residual skip branch at the current
+    resolution plus a max-pooled branch that recurses `depth` times.
     """
-    def __init__(self, in_channels, num_blocks=4, intermediate_channels=64, output_channels=17):
-        """
-        Args:
-            in_channels (int): Number of input image channels (e.g., 1 for grayscale).
-            num_blocks (int): Number of downsampling/upsampling blocks.
-            intermediate_channels (int): Feature size in intermediate layers.
-            output_channels (int): Number of output heatmap channels (landmarks).
-        """
-        super(Hourglass, self).__init__()
-        self.num_blocks = num_blocks
+    def __init__(self, depth, channels):
+        super().__init__()
+        self.skip = Residual(channels, channels)
+        self.down = Residual(channels, channels)
+        self.inner = Hourglass(depth - 1, channels) if depth > 1 else Residual(channels, channels)
+        self.up = Residual(channels, channels)
 
-        # Downsampling path
-        self.coord_convs = nn.ModuleList()
-        self.down_blocks = nn.ModuleList()
+    def forward(self, x):
+        low = self.up(self.inner(self.down(F.max_pool2d(x, 2, ceil_mode=True))))
+        return self.skip(x) + F.interpolate(low, size=x.shape[2:], mode='nearest')
 
-        for i in range(num_blocks):
-            input_ch = in_channels if i == 0 else intermediate_channels
-            # +1 to input for segmentation map
-            self.coord_convs.append(CoordConv(input_ch + 1, intermediate_channels))
-            self.down_blocks.append(ConvBlock(intermediate_channels, intermediate_channels))
 
-        # Bottleneck block (lowest resolution)
-        self.bottleneck = ConvBlock(intermediate_channels, intermediate_channels)
+class StackedHourglass(nn.Module):
+    """
+    Stacked Hourglass network (Newell et al. 2016) for landmark localization,
+    conditioned on CoordConv channels and the vein probability map.
 
-        # Upsampling path
-        self.up_blocks = nn.ModuleList()
-        for _ in range(num_blocks):
-            self.up_blocks.append(ConvBlock(intermediate_channels, intermediate_channels))
+    Returns one list entry of linear heatmaps (B, output_channels, H, W) per stack,
+    at the input resolution; the last one is the final prediction.
+    """
+    def __init__(self, in_channels=1, num_stacks=2, depth=4, channels=64, output_channels=17, stride=HM_STRIDE):
+        super().__init__()
+        self.num_stacks = num_stacks
 
-        # Final output block to produce landmark heatmaps
-        self.output_block = nn.Sequential(
-            ConvBlock(intermediate_channels, intermediate_channels),
-            nn.Conv2d(intermediate_channels, output_channels, kernel_size=1, stride=1, padding=0)
+        # +1 input channel for the vein probability map
+        self.stem = nn.Sequential(
+            CoordConv(in_channels + 1, channels // 2, kernel_size=7, stride=stride, padding=3),
+            Residual(channels // 2, channels),
+            Residual(channels, channels),
         )
+        self.hourglasses = nn.ModuleList([Hourglass(depth, channels) for _ in range(num_stacks)])
+        self.features = nn.ModuleList([
+            nn.Sequential(Residual(channels, channels), nn.Conv2d(channels, channels, 1), norm_relu(channels))
+            for _ in range(num_stacks)
+        ])
+        self.heads = nn.ModuleList([nn.Conv2d(channels, output_channels, 1) for _ in range(num_stacks)])
+        self.merge_features = nn.ModuleList([nn.Conv2d(channels, channels, 1) for _ in range(num_stacks - 1)])
+        self.merge_heatmaps = nn.ModuleList([nn.Conv2d(output_channels, channels, 1) for _ in range(num_stacks - 1)])
 
     def forward(self, image, segmentation):
         """
-        Forward pass for the hourglass model.
-
         Args:
-            image (Tensor): Input image tensor of shape (B, C, H, W).
-            segmentation (Tensor): Segmentation map of shape (B, 1, H, W).
+            image: Input image tensor of shape (B, C, H, W)
+            segmentation: Vein probability map of shape (B, 1, H, W)
 
         Returns:
-            Tensor: Output heatmaps for landmarks of shape (B, output_channels, H, W).
+            List of num_stacks heatmap tensors (B, output_channels, H, W).
         """
-        x = torch.cat([image, segmentation], dim=1)  # Combine inputs
-
-        skip_connections = []
-
-        # Downsampling with CoordConv + ConvBlock + MaxPool
-        for i in range(self.num_blocks):
-            x = self.coord_convs[i](x)
-            x = self.down_blocks[i](x)
-            skip_connections.append(x)
-            x = F.max_pool2d(x, kernel_size=2, stride=2, ceil_mode=True)
-
-            # Resize segmentation to match new spatial size and concatenate again
-            if i < self.num_blocks - 1:
-                segmentation = F.interpolate(segmentation, size=x.shape[2:], mode='nearest')
-                x = torch.cat([x, segmentation], dim=1)
-
-        # Bottleneck processing
-        x = self.bottleneck(x)
-
-        # Upsampling with skip connections
-        for i, up in enumerate(self.up_blocks):
-            # Upsample and add skip connection
-            x = F.interpolate(x, size=skip_connections[-(i + 1)].shape[2:], mode='nearest')
-            x = x + skip_connections[-(i + 1)]
-            x = up(x)
-
-        return self.output_block(x)
+        x = self.stem(torch.cat([image, segmentation], dim=1))
+        outputs = []
+        for i in range(self.num_stacks):
+            feat = self.features[i](self.hourglasses[i](x))
+            heatmaps = self.heads[i](feat)
+            outputs.append(F.interpolate(heatmaps, size=image.shape[2:], mode="bilinear", align_corners=False))
+            if i < self.num_stacks - 1:  # merge at the internal resolution
+                x = x + self.merge_features[i](feat) + self.merge_heatmaps[i](heatmaps)
+        return outputs
 
 
-def get_model(family="mosquito"):
+def stacked_hourglass_from_state_dict(state_dict):
     """
-    Instantiates the Hourglass model, loads pretrained weights, and returns it.
+    Build a StackedHourglass whose stacks, depth, channels and landmark count
+    match the given weights, so they need not be repeated in the config.
+    """
+    num_stacks = len({k.split(".")[1] for k in state_dict if k.startswith("heads.")})
+    output_channels, channels = state_dict["heads.0.weight"].shape[:2]
+    depth = max(k.split(".").count("inner") for k in state_dict if k.startswith("hourglasses.0."))
+    return StackedHourglass(in_channels=1, num_stacks=num_stacks, depth=depth,
+                            channels=channels, output_channels=output_channels)
+
+
+def get_model(family="culicidae"):
+    """
+    Instantiates the stacked Hourglass model, loads pretrained weights, and returns it.
 
     Args:
         family (str): Insect family name
 
     Returns:
-        Hourglass: The landmark detection model with loaded weights.
+        StackedHourglass: The landmark detection model with loaded weights.
     """
     config = get_config(family)
     device = torch.device(config["device"])
     N_landmarks = config["N_landmarks"]
     model_path = config["model_paths"]["landmark"]
-    HG_blocks = 4  # Number of hourglass levels
 
-    # Initialize model
-    landmark_model = Hourglass(
-        in_channels=1,
-        num_blocks=HG_blocks,
-        intermediate_channels=64,
-        output_channels=N_landmarks
-    )
+    state_dict = torch.load(model_path, map_location=device)
+    landmark_model = stacked_hourglass_from_state_dict(state_dict)
+
+    if landmark_model.heads[0].out_channels != N_landmarks:
+        raise ValueError(
+            f"Landmark weights {model_path} predict {landmark_model.heads[0].out_channels} "
+            f"landmarks, but the '{family}' config expects N_landmarks={N_landmarks}"
+        )
 
     # Load pretrained weights
-    landmark_model.load_state_dict(
-        torch.load(model_path, map_location=device)
-    )
+    landmark_model.load_state_dict(state_dict)
 
     return landmark_model
-
-def load_partial_weights(model, model_path, ignored_keys=("output_block.1.weight", "output_block.1.bias")):
-    """
-    Loads pretrained weights into a model, skipping layers with mismatched shapes.
-
-    Args:
-        model (nn.Module): Model to load weights into.
-        checkpoint_path (str): Path to the .pt or .pth file with weights.
-        ignored_keys (tuple): Keys to ignore (e.g., final output layer).
-    """
-    state_dict = torch.load(model_path, map_location="cpu")
-    model_dict = model.state_dict()
-
-    # Filter out keys to ignore
-    filtered_dict = {
-        k: v for k, v in state_dict.items() if k in model_dict and k not in ignored_keys
-    }
-
-    # Update model state dict
-    model_dict.update(filtered_dict)
-    model.load_state_dict(model_dict)
-    print(f"Loaded {len(filtered_dict)} parameters from pretrained model (skipped output layer)")
-
-def get_pretrained_model(family="mosquito"):
-    """
-    Get a pretrained model with partial weight loading.
-
-    Args:
-        family (str): Insect family name
-
-    Returns:
-        Hourglass: The landmark detection model with loaded weights
-    """
-    config = get_config(family)
-    N_landmarks = config["N_landmarks"]
-
-    landmark_model = Hourglass(
-        in_channels=1,
-        num_blocks=4,
-        intermediate_channels=64,
-        output_channels=N_landmarks
-    )
-
-    # Load all weights except the final layer
-    load_partial_weights(landmark_model, config["model_paths"]["landmark"])
-
-    return landmark_model
-
-

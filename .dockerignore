@@ -44,9 +44,12 @@ analysis/temp/
 
 # Image files (examples/test data)
 training/data/*
+training/data_combined
 training/data_droso
+training/data_mosquito
 training/data_tsetse
 training/data_othergenus
+training/data_psycho
 training/data_uba
 *.png
 *.jpg

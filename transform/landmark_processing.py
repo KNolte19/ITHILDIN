@@ -26,6 +26,7 @@ import os
 import numpy as np
 import pandas as pd
 import skimage as ski
+import torch
 from scipy.optimize import linear_sum_assignment
 
 from config import CONFIG
@@ -39,10 +40,41 @@ from transform import landmark_processing
 
 # ---------------------- SEGMENT TO LANDMARKS ---------------------- #
 
+def local_soft_argmax(heatmaps, radius=5):
+    """
+    Sub-pixel peak location per channel: the integer argmax, refined by the
+    centroid of the (non-negative) heatmap in a (2r+1)^2 window around it.
+    Identical to local_soft_argmax() in train_landmark_model_local_v2.py
+    (radius = SOFTARGMAX_RADIUS there).
+
+    Returns (B, K, 2) coordinates as (x, y) in pixels. Channels without
+    positive mass in the window return NaN, so they count as failures.
+    """
+    B, K, H, W = heatmaps.shape
+    flat = heatmaps.flatten(2)
+    idx = flat.argmax(-1)
+    offs = torch.arange(-radius, radius + 1, device=heatmaps.device)
+    ys = (idx // W)[..., None] + offs  # (B, K, 2r+1)
+    xs = (idx % W)[..., None] + offs
+    valid = ((ys >= 0) & (ys < H))[..., :, None] & ((xs >= 0) & (xs < W))[..., None, :]
+    lin = ys.clamp(0, H - 1)[..., :, None] * W + xs.clamp(0, W - 1)[..., None, :]
+    win = flat.gather(-1, lin.flatten(2)).view_as(lin).clamp(min=0) * valid
+
+    mass = win.sum((-2, -1))
+    x = (win * xs[..., None, :]).sum((-2, -1)) / mass
+    y = (win * ys[..., :, None]).sum((-2, -1)) / mass
+    coords = torch.stack([x, y], -1)
+    coords[mass <= 0] = float("nan")
+    return coords
+
+
 def heatmap_to_coordinates(heatmap: np.ndarray) -> np.ndarray:
     """
-    Converts heatmaps to landmark coordinates by extracting the argmax position
-    for each landmark and normalizing it to the range [0, 1].
+    Converts heatmaps to landmark coordinates with the local soft-argmax of the
+    landmark training script and normalizes them to the range [0, 1].
+
+    A heatmap without positive mass around its peak (no landmark found) falls
+    back to the integer argmax, so downstream steps always get a coordinate.
 
     Args:
         heatmap (np.ndarray): Shape (N_landmarks, H, W), per-landmark heatmaps.
@@ -53,22 +85,18 @@ def heatmap_to_coordinates(heatmap: np.ndarray) -> np.ndarray:
                     Row 1 = Y coordinates (vertical axis, normalized to [0, 1]).
     """
     N_landmarks, height, width = heatmap.shape
-    coord_prediction = np.zeros((N_landmarks, 2), dtype=np.float32)
+    heatmap = torch.from_numpy(np.asarray(heatmap, dtype=np.float32))
 
-    for i in range(N_landmarks):
-        try:
-            # Get (row, col) of max activation
-            max_index = np.unravel_index(np.argmax(heatmap[i]), heatmap[i].shape)
-            # max_index is (row, col) = (y, x)
-            # Normalize: row/height for y, col/width for x
-            coord_prediction[i] = np.array(max_index) / [height, width]  # [y_norm, x_norm]
-        except Exception:
-            coord_prediction[i] = [0.0, 0.0]  # fallback on failure
+    coords = local_soft_argmax(heatmap[None])[0].numpy()  # (N, 2) as (x, y) in pixels
 
-    # coord_prediction is (N, 2) with columns [y, x]
-    # We need to return (2, N) with row 0 = X, row 1 = Y
-    # So swap columns: [:, [1, 0]] makes it [x, y], then .T makes it (2, N)
-    return coord_prediction[:, [1, 0]].T
+    # Fallback for channels without a positive peak: integer argmax
+    failed = np.isnan(coords).any(axis=1)
+    if failed.any():
+        rows, cols = np.unravel_index(heatmap.flatten(1).argmax(-1).numpy(), (height, width))
+        coords[failed] = np.stack([cols, rows], axis=1)[failed]
+
+    # Normalize: x/width, y/height, and return (2, N) with row 0 = X, row 1 = Y
+    return (coords / [width, height]).astype(np.float32).T
 
 
 def snap_to_closest_skeleton(point: np.ndarray, skeleton: np.ndarray) -> tuple[float, float]:

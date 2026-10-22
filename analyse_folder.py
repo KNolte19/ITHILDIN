@@ -41,7 +41,7 @@ def _collect_images(root_folder):
 	return sorted(image_paths)
 
 
-def run_folder_pipeline(folder_path, family="mosquito"):
+def run_folder_pipeline(folder_path, family="culicidae"):
 	"""
 	Run the full ITHILDIN pipeline for all images in folder_path recursively.
 
@@ -137,7 +137,7 @@ def main_cli():
 	)
 	parser.add_argument(
 		"--family",
-		default="mosquito",
+		default="culicidae",
 		choices=sorted(AVAILABLE_FAMILIES.keys()),
 		help="Insect family configuration to use.",
 	)
