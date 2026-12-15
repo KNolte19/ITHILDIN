@@ -14,7 +14,6 @@ analysis/temp/output.csv
 /ithildin_env
 *.tps
 /training/data_psycho
-/training/models_psycho
 /training/data_uba
 /wireframes
 *.ipynb
@@ -22,3 +21,4 @@ analysis/temp/output.csv
 /wandb
 /training/data_mosquito
 /training/data_combined
+/animations
