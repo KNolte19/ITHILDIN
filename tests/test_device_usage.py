@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Kristopher Nolte
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """
 Tests to verify that all deep-learning models are loaded onto the device
 specified in the family configuration (CUDA, MPS, or CPU).

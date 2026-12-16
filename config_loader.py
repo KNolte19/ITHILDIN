@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Kristopher Nolte
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """
 Configuration loader module for ITHILDIN wing analysis pipeline.
 

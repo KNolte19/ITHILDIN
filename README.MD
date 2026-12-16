@@ -128,7 +128,19 @@ https://doi.org/10.1016/j.ecoinf.2026.104031
 
 ## License
 
-AGPLv3
+Copyright (C) 2026 Kristopher Nolte
+
+This program is free software: you can redistribute it and/or modify it under the
+terms of the GNU Affero General Public License as published by the Free Software
+Foundation, version 3 only (AGPL-3.0-only).
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the [LICENSE](LICENSE) file for the full license text.
+
+Because this is a network application, AGPL-3.0 section 13 applies: if you run a
+modified version as a web service, you must offer its users the corresponding
+source code (the web interface links to the source in its footer).
 
 ## Version
 
